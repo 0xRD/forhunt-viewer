@@ -2,8 +2,11 @@
 //! menu sets a mode and a scope, value counts come from
 //! `fhv_engine::dupes` (dictionary bitmaps, else a background scan with
 //! progress and cancel), and the grid looks each visible cell up.
+//!
+//! *Color each value* (#40) needs no count: each distinct value gets the
+//! next color of the rule palette and keeps it ([`Hues`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -23,6 +26,8 @@ pub enum Mode {
     Duplicates,
     Unique,
     Both,
+    /// Each distinct value its own color (#40).
+    Values,
 }
 
 impl Mode {
@@ -77,9 +82,79 @@ impl Drop for Job {
     }
 }
 
+/// Palette slot of each value of a column colored by value: values in the
+/// column's sort order when it has a dictionary (so the same file gives the
+/// same colors), else in the order they are first shown. A value keeps its
+/// color; past [`Hues::MAX`] values a hash of the value picks it.
+#[derive(Default)]
+pub struct Hues {
+    map: HashMap<String, u8>,
+    /// Case setting the map was made with (case-insensitive: values folded).
+    case_sensitive: bool,
+    /// Made (else made on the next poll).
+    init: bool,
+    /// Made from the column's dictionary.
+    seeded: bool,
+    next: usize,
+}
+
+impl Hues {
+    const MAX: usize = 1 << 16;
+
+    fn key(&self, v: &str) -> String {
+        if self.case_sensitive {
+            v.to_string()
+        } else {
+            v.to_lowercase()
+        }
+    }
+
+    fn add(&mut self, k: String, n: usize) -> u8 {
+        let h = (self.next % n) as u8;
+        self.next += 1;
+        self.map.insert(k, h);
+        h
+    }
+
+    /// Palette slot (0..n) of `v`; None for blank cells.
+    pub fn of(&mut self, v: &str, n: usize) -> Option<u8> {
+        if v.trim().is_empty() || n == 0 {
+            return None;
+        }
+        let k = self.key(v);
+        if let Some(&h) = self.map.get(&k) {
+            return Some(h);
+        }
+        if self.map.len() >= Self::MAX {
+            use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+            let h = BuildHasherDefault::<DefaultHasher>::default().hash_one(&k);
+            return Some((h % n as u64) as u8);
+        }
+        Some(self.add(k, n))
+    }
+
+    /// Starts again for `case_sensitive`, from the dictionary's values when
+    /// the column has one.
+    fn reset(&mut self, case_sensitive: bool, dict: Option<&[String]>, n: usize) {
+        *self = Hues {
+            case_sensitive,
+            init: true,
+            seeded: dict.is_some(),
+            ..Default::default()
+        };
+        for v in dict.unwrap_or_default() {
+            let k = self.key(v);
+            if !v.trim().is_empty() && !self.map.contains_key(&k) && self.map.len() < Self::MAX {
+                self.add(k, n);
+            }
+        }
+    }
+}
+
 pub struct Col {
     pub mode: Mode,
     pub scope: Scope,
+    pub hues: Hues,
     counts: Option<(Arc<Counts>, Key)>,
     job: Option<Job>,
     pub error: Option<String>,
@@ -109,6 +184,7 @@ impl Dupes {
         let col = self.cols.entry(c).or_insert(Col {
             mode,
             scope,
+            hues: Hues::default(),
             counts: None,
             job: None,
             error: None,
@@ -149,12 +225,15 @@ impl Dupes {
             let pct = j.done.load(Ordering::Relaxed) * 100 / j.total.max(1);
             return format!(" [counting {}%]", pct.min(100));
         }
+        if x.mode == Mode::Values {
+            return " [by value]".into();
+        }
         let capped = x.counts.as_ref().is_some_and(|(k, _)| k.capped);
         let m = match x.mode {
             Mode::Duplicates => "dup",
             Mode::Unique => "uniq",
             Mode::Both => "dup+uniq",
-            Mode::Off => return String::new(),
+            Mode::Off | Mode::Values => return String::new(),
         };
         format!(" [{m}{}]", if capped { ", capped" } else { "" })
     }
@@ -162,6 +241,12 @@ impl Dupes {
     /// Tooltip of the header mark.
     pub fn header_tip(&self, c: usize) -> Option<String> {
         let x = self.cols.get(&c)?;
+        if x.mode == Mode::Values {
+            return Some(format!(
+                "each value in its own color ({} colors, repeated past that many values)",
+                crate::rules::PALETTE.len()
+            ));
+        }
         if let Some(e) = &x.error {
             return Some(format!("duplicate count failed: {e}"));
         }
@@ -193,6 +278,28 @@ pub fn poll(t: &mut Tab, case_sensitive: bool) -> bool {
     if t.dupes.cols.is_empty() || !t.ready() {
         return false;
     }
+    // Colors by value: seeded from the dictionary once the column index is
+    // there, again when the case setting changes.
+    let index = t.table.column_index();
+    let mut recolor = false;
+    for (&c, col) in t.dupes.cols.iter_mut() {
+        if col.mode != Mode::Values {
+            continue;
+        }
+        let dict = index
+            .as_ref()
+            .and_then(|i| i.cols.get(c)?.dict.as_ref())
+            .map(|d| d.values.as_slice());
+        let h = &col.hues;
+        if !h.init || h.case_sensitive != case_sensitive || (dict.is_some() && !h.seeded) {
+            col.hues
+                .reset(case_sensitive, dict, crate::rules::PALETTE.len());
+            recolor = true;
+        }
+    }
+    if recolor {
+        t.repaint_cells();
+    }
     // Wait for the view a running query is about to show.
     let querying = t
         .job
@@ -202,6 +309,11 @@ pub fn poll(t: &mut Tab, case_sensitive: bool) -> bool {
     let view = t.view.rows.clone();
     let table = t.table.clone();
     for (&c, col) in t.dupes.cols.iter_mut() {
+        if col.mode == Mode::Values {
+            col.counts = None;
+            col.job = None;
+            continue;
+        }
         if let Some(j) = &col.job {
             match j.rx.try_recv() {
                 Ok(Ok(k)) => {
@@ -282,6 +394,7 @@ pub fn menu(ui: &mut Ui, cur: Option<(Mode, Scope)>) -> Option<(Mode, Scope)> {
             (Mode::Duplicates, "Highlight duplicates"),
             (Mode::Unique, "Highlight unique values (appear once)"),
             (Mode::Both, "Both"),
+            (Mode::Values, "Color each value (its own color)"),
         ] {
             if ui.selectable_label(mode == m, label).clicked() {
                 out = Some((m, scope));
@@ -290,7 +403,7 @@ pub fn menu(ui: &mut Ui, cur: Option<(Mode, Scope)>) -> Option<(Mode, Scope)> {
         }
         ui.separator();
         ui.label("Count over:");
-        ui.add_enabled_ui(mode != Mode::Off, |ui| {
+        ui.add_enabled_ui(!matches!(mode, Mode::Off | Mode::Values), |ui| {
             for (s, label) in [
                 (Scope::View, "the filtered view"),
                 (Scope::File, "the whole file"),
@@ -304,4 +417,28 @@ pub fn menu(ui: &mut Ui, cur: Option<(Mode, Scope)>) -> Option<(Mode, Scope)> {
         ui.label("Blank cells are ignored; case follows the Aa setting.");
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hues_by_first_sight_or_dictionary() {
+        let mut h = Hues::default();
+        h.reset(false, None, 3);
+        assert_eq!(h.of("b", 3), Some(0));
+        assert_eq!(h.of("A", 3), Some(1));
+        assert_eq!(h.of("a", 3), Some(1), "case folded");
+        assert_eq!(h.of("c", 3), Some(2));
+        assert_eq!(h.of("d", 3), Some(0), "the palette repeats");
+        assert_eq!(h.of("b", 3), Some(0), "a value keeps its color");
+        assert_eq!(h.of("  ", 3), None);
+        let dict: Vec<String> = ["x", "X", "y"].map(String::from).to_vec();
+        h.reset(true, Some(&dict), 3);
+        assert_eq!(h.of("y", 3), Some(2));
+        assert_eq!(h.of("X", 3), Some(1));
+        h.reset(false, Some(&dict), 3);
+        assert_eq!(h.of("y", 3), Some(1));
+    }
 }

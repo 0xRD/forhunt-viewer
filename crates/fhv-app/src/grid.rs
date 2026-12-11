@@ -767,10 +767,11 @@ pub fn show(
         painter.rect_filled(fr, 0.0, visuals.extreme_bg_color);
         for (c, &(x0, x1)) in xs.iter().enumerate() {
             let r = Rect::from_min_max(pos2(x0, fr.min.y), pos2(x1, fr.max.y));
+            // Egui widgets do not clip: the field takes the visible part of
+            // the column, so it stays while any of it is on screen (#41).
             let clip = clip_for(c, r);
-            // Only fully visible cells get a widget (egui widgets do not clip).
-            if clip.width() + 0.5 >= r.width() && r.width() > 30.0 {
-                (cb.filter_cell)(ui, c, r.shrink(1.5));
+            if clip.width() > 30.0 {
+                (cb.filter_cell)(ui, c, clip.shrink(1.5));
             }
         }
     }

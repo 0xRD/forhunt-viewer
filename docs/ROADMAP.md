@@ -5,7 +5,8 @@ Open work, roughly by priority.
 ## Features
 - Sigma: a `Version` column in forhunt's CSV (rules testing it, D-108); a raw-text literal gate before
   the payload is parsed (rows of plans with gated rules only); keep detection
-  results in sessions; a "Detections" column for sorting and export.
+  results in sessions; sorting by and exporting the Sigma columns (#44,
+  D-115); the Sigma columns in the global search.
 - Column statistics and a time histogram.
 - Per-tool column layouts.
 - Leftover from the 0.5.0 issues: screenshots of the header contrast
@@ -19,6 +20,7 @@ Open work, roughly by priority.
   file outside sessions (#2); README theme screenshots (#12).
 - Merged timeline of several CSV files (evidence files already merge, D-033).
 - JSONL input.
+- Keep filters and layout when the delimiter changes (#42 reopens the tab).
 
 ## Input
 - Prefetch `ExecutableName` stops at 29 characters, as stored: say so in the UI.

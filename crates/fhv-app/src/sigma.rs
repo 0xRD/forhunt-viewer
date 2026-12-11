@@ -1014,6 +1014,31 @@ pub struct Paint {
     levels: Vec<u8>,
     cols: Vec<Vec<usize>>,
     titles: Vec<String>,
+    /// Text of the Sigma rules column: titles, most severe first (#44).
+    rules: Vec<String>,
+}
+
+/// Columns the grid adds after the file's once detection has run (#44).
+pub const COLUMNS: [&str; 2] = ["Sigma level", "Sigma rules"];
+pub const COL_LEVEL: usize = 0;
+/// Initial widths of [`COLUMNS`].
+pub const COL_WIDTHS: [f32; 2] = [100.0, 320.0];
+
+/// Text of Sigma column `i` for a data row.
+pub fn col_text(res: &Detections, i: usize, row: u32) -> String {
+    match i {
+        COL_LEVEL => LEVELS[res.row_level(row) as usize].to_string(),
+        _ => rule_list(res, row),
+    }
+}
+
+fn rule_list(res: &Detections, row: u32) -> String {
+    let rules = res.set.rules();
+    res.row_rules(row)
+        .iter()
+        .map(|&r| rules[r as usize].title.as_str())
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 #[derive(Default)]
@@ -1030,6 +1055,11 @@ pub struct TabSigma {
     /// Rule list filter of the panel.
     pub search: String,
     pub paint: Paint,
+    /// "contains" text of the filter row under [`COLUMNS`] (#44).
+    pub col_text: [String; 2],
+    col_rows: Option<Arc<RoaringBitmap>>,
+    /// Widths of [`COLUMNS`] in the grid (0: not set yet).
+    pub widths: [f32; 2],
 }
 
 impl TabSigma {
@@ -1062,6 +1092,58 @@ impl TabSigma {
                 .unwrap_or_default(),
         };
         self.focus_rows = Some((f.clone(), Arc::new(rows)));
+    }
+
+    /// Sets the filter text under Sigma column `i` (#44).
+    pub fn set_col_text(&mut self, i: usize, text: String) {
+        if let Some(x) = self.col_text.get_mut(i) {
+            *x = text;
+        }
+        self.update_col_rows();
+    }
+
+    pub fn clear_col_text(&mut self) {
+        self.col_text = Default::default();
+        self.col_rows = None;
+    }
+
+    /// Rows whose Sigma columns contain the filter texts (case ignored): a
+    /// level text keeps the levels whose name holds it, a rule text the
+    /// rows of the rules whose title holds it. Computed per level and per
+    /// rule, never per row.
+    fn update_col_rows(&mut self) {
+        self.col_rows = None;
+        let Some(res) = &self.result else { return };
+        let [lt, rt] = self.col_text.clone().map(|t| t.trim().to_lowercase());
+        let mut out: Option<RoaringBitmap> = None;
+        if !lt.is_empty() {
+            let mut b = RoaringBitmap::new();
+            for (name, rows) in LEVELS.iter().zip(&res.level).skip(1) {
+                if name.contains(&lt) {
+                    b |= rows;
+                }
+            }
+            out = Some(b);
+        }
+        if !rt.is_empty() {
+            let rules = res.set.rules();
+            let mut b = RoaringBitmap::new();
+            for (r, rows) in &res.hits {
+                if rules[*r as usize].title.to_lowercase().contains(&rt) {
+                    b |= rows;
+                }
+            }
+            out = Some(match out {
+                Some(a) => a & b,
+                None => b,
+            });
+        }
+        self.col_rows = out.map(Arc::new);
+    }
+
+    /// Rows the Sigma columns' filters keep (a term of the tab's query).
+    pub fn col_filter_rows(&self) -> Option<Arc<RoaringBitmap>> {
+        self.col_rows.clone()
     }
 
     /// Rows the filter keeps (a term of the tab's query).
@@ -1171,6 +1253,11 @@ pub fn poll(t: &mut Tab) -> bool {
                     t.sigma.result = Some(Arc::new(d));
                     // The panel opens on the first run, not again once closed.
                     t.sigma.panel |= first;
+                    let col_filter = t.sigma.col_rows.is_some();
+                    t.sigma.update_col_rows();
+                    if col_filter {
+                        t.requery();
+                    }
                     if t.sigma.focus.is_some() {
                         t.sigma.set_focus(focus);
                         t.sigma.focus_not = not && t.sigma.focus.is_some();
@@ -1383,6 +1470,7 @@ pub fn paint(t: &mut Tab, first: u64, ids: &[u32]) {
     p.levels.clear();
     p.cols.clear();
     p.titles.clear();
+    p.rules.clear();
     for (k, &row) in ids.iter().enumerate() {
         let lvl = res.row_level(row);
         p.levels.push(lvl);
@@ -1428,6 +1516,11 @@ pub fn paint(t: &mut Tab, first: u64, ids: &[u32]) {
         }
         p.cols.push(cols);
         p.titles.push(titles);
+        p.rules.push(if lvl > 0 {
+            rule_list(&res, row)
+        } else {
+            String::new()
+        });
     }
 }
 
@@ -1445,6 +1538,15 @@ impl Paint {
     /// File column `c` of slot `k` shows a field a matching rule tests.
     pub fn tested(&self, k: u64, c: usize) -> bool {
         self.slot(k).is_some_and(|i| self.cols[i].contains(&c))
+    }
+
+    /// Text of Sigma column `i` at slot `k` (empty without a detection).
+    pub fn col(&self, k: u64, i: usize) -> &str {
+        let Some(s) = self.slot(k) else { return "" };
+        match i {
+            COL_LEVEL => LEVELS[self.levels[s] as usize],
+            _ => self.rules.get(s).map_or("", String::as_str),
+        }
     }
 
     pub fn titles(&self, k: u64) -> Option<&str> {

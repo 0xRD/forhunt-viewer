@@ -1,6 +1,8 @@
 //! UI tests for issues #33 to #36: reopening the detail pane, auto-size to
 //! the longest cell, the horizontal scrollbar and widening past the edge,
-//! cut cells.
+//! cut cells; and #40 to #43: colors by value, the filter field of a wide
+//! column, the delimiter in the status bar, Ctrl+F matches in the detail
+//! pane.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -189,4 +191,123 @@ fn the_ellipsis_of_a_cut_cell_opens_the_detail_pane() {
     let p = egui::pos2(x1 - 8.0, g.body.min.y + row_h * 1.5);
     click(&mut h2, p);
     assert!(!h2.state().settings.detail_pane);
+}
+
+#[test]
+fn color_each_value_keeps_one_color_per_value() {
+    use crate::dupes::{Mode, Scope};
+    let dir = tempfile::tempdir().unwrap();
+    let file = sample(dir.path());
+    let mut h = harness(dir.path(), &file, false);
+    ready(&mut h);
+    // User (file column 2) alternates jdoe / asmith.
+    h.state_mut().tabs[0]
+        .dupes
+        .set(2, Mode::Values, Scope::View);
+    h.state_mut().tabs[0].repaint_cells();
+    h.run_steps(3);
+    let t = &h.state().tabs[0];
+    assert_eq!(t.dupes.header_mark(2), " [by value]");
+    let bg = |row: u64| crate::rules::cell_style(t, row, 2).bg;
+    assert!(bg(0).is_some());
+    assert_eq!(bg(0), bg(2));
+    assert_eq!(bg(1), bg(3));
+    assert_ne!(bg(0), bg(1));
+    // Other columns are untouched.
+    assert_eq!(crate::rules::cell_style(t, 0, 1).bg, None);
+}
+
+#[test]
+fn filter_field_stays_on_a_column_wider_than_the_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = sample(dir.path());
+    let mut h = harness(dir.path(), &file, false);
+    ready(&mut h);
+    assert!(h.query_by_label("filter Message").is_some());
+    // Message (file column 3) wider than the window: it never fits whole.
+    h.state_mut().tabs[0].widths.insert(3, 3000.0);
+    h.run_steps(3);
+    assert!(h.query_by_label("filter Message").is_some());
+    // Scrolled so only its right part shows at the left edge.
+    h.state_mut().tabs[0].grid.scroll_x = 2500.0;
+    h.run_steps(3);
+    assert!(h.query_by_label("filter Message").is_some());
+    h.get_by_label("filter Message").focus();
+    h.step();
+    h.get_by_label("filter Message").type_text("msg 12");
+    h.step();
+    let t0 = Instant::now();
+    while h.state().tabs[0].job.is_some() || h.state().tabs[0].view.len() == 3000 {
+        assert!(t0.elapsed() < Duration::from_secs(20), "timed out");
+        std::thread::sleep(Duration::from_millis(5));
+        h.step();
+    }
+    // msg 12, msg 120..129, msg 1200..1299 but 1237 (a long message).
+    assert_eq!(h.state().tabs[0].view.len(), 110);
+}
+
+#[test]
+fn pipe_separated_files_and_the_delimiter_in_the_status_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("events.psv");
+    // Every line has two commas: as many as it has pipes.
+    let mut s = String::from("Time|User|Message, detail, more\n");
+    for i in 0..50 {
+        s.push_str(&format!(
+            "2024-03-11 10:00:{:02}|jdoe|logon {i}, ok, a\n",
+            i % 60
+        ));
+    }
+    std::fs::write(&p, &s).unwrap();
+    let mut h = harness(dir.path(), &p, false);
+    ready(&mut h);
+    assert_eq!(h.state().tabs[0].table.dialect.delim, b'|');
+    assert_eq!(h.state().tabs[0].table.columns.len(), 3);
+    // Changed in place from the status bar.
+    h.get_by_label("'|'").click();
+    h.run_steps(2);
+    h.get_by_label("comma ,").click();
+    h.run_steps(2);
+    ready(&mut h);
+    assert_eq!(h.state().tabs[0].table.dialect.delim, b',');
+    assert_eq!(h.state().tabs[0].table.columns.len(), 3);
+    assert_eq!(h.state().tabs[0].table.columns[0], "Time|User|Message");
+    // And back.
+    h.get_by_label("','").click();
+    h.run_steps(2);
+    h.get_by_label("pipe |").click();
+    h.run_steps(2);
+    ready(&mut h);
+    assert_eq!(h.state().tabs[0].table.dialect.delim, b'|');
+    assert_eq!(h.state().tabs[0].table.columns[2], "Message, detail, more");
+}
+
+#[test]
+fn ctrl_f_matches_in_the_detail_pane_have_their_own_color() {
+    let th = crate::theme::builtin()
+        .iter()
+        .find(|t| t.name == "Dark")
+        .unwrap()
+        .clone();
+    let (dh, fh) = (th.detail_highlight, th.find_hit());
+    assert_ne!(fh.bg.0, dh.bg.0);
+    assert_ne!(fh.bg.0, th.search_hit.0);
+    let font = egui::FontId::monospace(12.0);
+    let job = crate::app::find_job("Logon by JDOE and jdoe", "jdoe", font, dh.fg.0, fh, 400.0);
+    let hits: Vec<&str> = job
+        .sections
+        .iter()
+        .filter(|s| s.format.background == fh.bg.0)
+        .map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0])
+        .collect();
+    assert_eq!(hits, ["JDOE", "jdoe"]);
+    let job = crate::app::find_job(
+        "no match",
+        "jdoe",
+        egui::FontId::monospace(12.0),
+        dh.fg.0,
+        fh,
+        400.0,
+    );
+    assert!(job.sections.iter().all(|s| s.format.background != fh.bg.0));
 }

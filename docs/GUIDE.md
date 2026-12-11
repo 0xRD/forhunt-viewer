@@ -136,6 +136,10 @@ version.
   background (the header shows the progress). Coloring rules win over the
   fill (the bar stays). At most 2,097,152 distinct values are counted per
   column (the header says "capped" past that).
+  *Color each value* gives every distinct value its own color of the rule
+  palette instead (eight colors, repeated past eight values) and keeps it
+  wherever the value appears: in sorted order for columns with few values,
+  else in the order they come into view. Nothing is counted.
 - **Grouping.** Right-click a header > *Group by this column*, then again
   on other columns for nested groups (first chosen = outermost, like
   `Channel > EventId > User`). Group header rows show the value and the
@@ -184,6 +188,12 @@ version.
   - The **Detections panel** lists the rules that matched, by level, with
     counts: click a rule or a level to filter the view to its rows (a chip you
     can invert or remove like any filter).
+  - Two columns end the grid once detection has run: **Sigma level** (the
+    row's most severe level, in its color) and **Sigma rules** (the titles,
+    most severe first), empty on rows without a detection. Type in their
+    filter-row fields to keep the rows whose level or rule titles contain the
+    text (case ignored); *Clear filters* clears them. They are copied like any
+    column (not exported, not sorted).
   - The **detail pane** lists the selected row's rules, one short entry
     each: level, title and author (the rule licence asks for it), in a list
     that scrolls so the row's fields stay in view. Hover an entry for the
@@ -235,7 +245,10 @@ version.
 - **Files.**
   - Tabs, drag and drop, recent files.
   - Encodings: UTF-8 (with or without BOM), UTF-16LE/BE, Windows-1252.
-  - Delimiters `,` `;` tab `|`, auto-detected. When the header row was only a
+  - Delimiters `,` `;` tab `|`, auto-detected; a `.psv` file is read as
+    pipe-separated (`.tsv` / `.tab` as tab-separated) unless its lines say
+    otherwise. Click the delimiter in the status bar to split the columns on
+    another one (or any character) at once. When the header row was only a
     guess, the status bar says so; File > *Reopen with options…* sets the
     header and delimiter by hand.
   - Dates: detected per column in many shapes: ISO 8601 / RFC 3339 (basic
@@ -441,7 +454,7 @@ TargetUserName is not blank AND NOT (IpAddress = "-" OR IpAddress = "::1")
 |---|---|
 | Ctrl+O | open files |
 | Ctrl+W | close tab |
-| Ctrl+F | global search |
+| Ctrl+F | global search (matches also stand out in the detail pane) |
 | Ctrl+L | query bar (Enter applies, Tab completes, Esc reverts) |
 | Ctrl+D | show / hide the detail pane (or its × button) |
 | Ctrl+Shift+D | run Sigma detection (no rules yet: opens Settings > Detection rules) |

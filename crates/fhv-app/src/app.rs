@@ -137,6 +137,8 @@ pub struct App {
     evidence_dlg: Option<String>,
     /// Reopen with options: (tab path, first row is header, delimiter).
     reopen_dlg: Option<(PathBuf, bool, String)>,
+    /// Text of the status bar's "other" delimiter field.
+    delim_custom: String,
     /// Evidence being parsed by forhunt into a CSV (D-033).
     conversions: Vec<crate::convert::Conversion>,
     pub(crate) help: bool,
@@ -213,6 +215,7 @@ impl App {
             note_edit: None,
             evidence_dlg: None,
             reopen_dlg: None,
+            delim_custom: String::new(),
             conversions: Vec::new(),
             help: false,
             html_clip: None,
@@ -1018,6 +1021,7 @@ impl App {
             let any = t.filters.iter().any(ColFilter::is_active)
                 || t.query.residual.is_some()
                 || t.sigma.focus.is_some()
+                || t.sigma.col_filter_rows().is_some()
                 || t.tagged_only
                 || t.bad_only
                 || (t.search_filter && !t.search.is_empty());
@@ -1032,6 +1036,7 @@ impl App {
                 t.tagged_only = false;
                 t.bad_only = false;
                 t.sigma.set_focus(None);
+                t.sigma.clear_col_text();
                 // The search text is a filter too; the "only matches" box
                 // keeps the user's choice (D-040).
                 if t.search_filter {
@@ -1252,6 +1257,7 @@ impl App {
             }
             return;
         };
+        let mut reparse = None;
         ui.horizontal(|ui| {
             let total = t.table.row_count();
             ui.label(format!(
@@ -1309,16 +1315,11 @@ impl App {
                              options… and untick \"First row is a header\".",
                     );
                 }
-                let d = &t.table.dialect;
-                let delim = match d.delim {
-                    b'\t' => "tab".to_string(),
-                    c => format!("'{}'", c as char),
-                };
+                let d = t.table.dialect;
+                ui.spacing_mut().item_spacing.x = 0.0;
                 ui.label(
                     RichText::new(format!(
-                        "{} | {} | {} | {}{}",
-                        t.table.encoding.name(),
-                        delim,
+                        " | {} | {}{}",
                         if d.header { "header" } else { "no header" },
                         fmt_bytes(t.table.file_len),
                         if t.table
@@ -1332,8 +1333,20 @@ impl App {
                     ))
                     .weak(),
                 );
+                // The delimiter, changed in place (#42). Evidence tabs are
+                // forhunt's own CSV: nothing to choose.
+                if t.inputs.is_empty() {
+                    reparse = delim_menu(ui, d.delim, &mut self.delim_custom);
+                } else {
+                    ui.label(RichText::new(delim_name(d.delim)).weak());
+                }
+                ui.label(RichText::new(format!("{} | ", t.table.encoding.name())).weak());
             });
         });
+        if let Some(delim) = reparse {
+            let header = self.tabs[self.active].table.dialect.header;
+            self.reopen_with(self.active, header, delim);
+        }
     }
 
     fn detail_pane(&mut self, ui: &mut Ui) {
@@ -1435,7 +1448,11 @@ impl App {
         };
         let reveal = self.detail_hl != hl.map(|f| (row, f));
         self.detail_hl = hl.map(|f| (row, f));
-        let dh = crate::theme::current(ui.ctx()).detail_highlight;
+        let th = crate::theme::current(ui.ctx());
+        let (dh, fh) = (th.detail_highlight, th.find_hit());
+        // Ctrl+F matches in their own color, also over the highlighted
+        // field's (#43).
+        let needle = t.search.clone();
         let mut picked = None;
         egui::ScrollArea::vertical()
             .auto_shrink(false)
@@ -1453,10 +1470,14 @@ impl App {
                                 .unwrap_or_else(|| format!("(extra field {})", i + 1));
                             let here = hl == Some(i);
                             let bg = ui.painter().add(egui::Shape::Noop);
-                            let mut name = RichText::new(name).strong();
-                            if here {
-                                name = name.color(dh.fg.0);
-                            }
+                            let name_color = if here {
+                                dh.fg.0
+                            } else {
+                                ui.visuals().strong_text_color()
+                            };
+                            let font = egui::TextStyle::Body.resolve(ui.style());
+                            let name =
+                                find_job(&name, &needle, font, name_color, fh, f32::INFINITY);
                             let r = ui
                                 .add(egui::Label::new(name).sense(egui::Sense::click()))
                                 .on_hover_text("click: select this cell in the grid");
@@ -1471,10 +1492,23 @@ impl App {
                             });
                             let vr = ui.vertical(|ui| {
                                 let mut text = shown_all[i].as_str();
+                                let color = if here {
+                                    dh.fg.0
+                                } else {
+                                    ui.visuals().text_color()
+                                };
+                                let mut layouter =
+                                    |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+                                        let font = egui::TextStyle::Monospace.resolve(ui.style());
+                                        let job =
+                                            find_job(buf.as_str(), &needle, font, color, fh, wrap);
+                                        ui.fonts_mut(|f| f.layout_job(job))
+                                    };
                                 let mut te = egui::TextEdit::multiline(&mut text)
                                     .font(egui::TextStyle::Monospace)
                                     .desired_rows(1)
-                                    .desired_width(f32::INFINITY);
+                                    .desired_width(f32::INFINITY)
+                                    .layouter(&mut layouter);
                                 if here {
                                     te = te.background_color(dh.bg.0).text_color(dh.fg.0);
                                 }
@@ -1582,6 +1616,10 @@ impl App {
         // Filter row and menus need the tab mutably while the grid holds the
         // source; collect their actions and apply after.
         let mut quick_edits: Vec<(usize, String)> = Vec::new();
+        let mut sigma_edits: Vec<(usize, String)> = Vec::new();
+        let sigma_text = t.sigma.col_text.clone();
+        let sigma_base = DC_FIRST + t.order.len();
+        let sigma_n = t.sigma_cols();
         let open_editor: std::cell::Cell<Option<usize>> = std::cell::Cell::new(None);
         let mut header_action: Option<HeaderAction> = None;
         let mut open_datefmt: Option<usize> = None;
@@ -1606,6 +1644,25 @@ impl App {
         let mut copy_as_headers = self.copy_as_headers;
         let resp = {
             let mut filter_cell = |ui: &mut Ui, dc: usize, rect: egui::Rect| {
+                // Under the Sigma columns: a "contains" on their text (#44).
+                if let Some(i) = dc.checked_sub(sigma_base).filter(|&i| i < sigma_n) {
+                    let mut q = sigma_text[i].clone();
+                    let r = ui.put(
+                        rect,
+                        egui::TextEdit::singleline(&mut q)
+                            .id_salt(("fhv-sigma-filter", i))
+                            .hint_text("contains…")
+                            .margin(egui::vec2(4.0, 2.0))
+                            .interactive(ready),
+                    );
+                    let label = format!("filter {}", crate::sigma::COLUMNS[i]);
+                    ui.ctx()
+                        .accesskit_node_builder(r.id, |n| n.set_label(label));
+                    if r.changed() {
+                        sigma_edits.push((i, q));
+                    }
+                    return;
+                }
                 let Some(c) = file_col(dc) else { return };
                 let mut q = filters[c].quick.clone();
                 let bw = 18.0;
@@ -1617,6 +1674,9 @@ impl App {
                 let r = ui.put(
                     te,
                     egui::TextEdit::singleline(&mut q)
+                        // Keeps focus while other fields come and go with
+                        // horizontal scrolling.
+                        .id_salt(("fhv-filter", c))
                         .hint_text(if utc {
                             "contains (UTC)…"
                         } else {
@@ -1819,6 +1879,10 @@ impl App {
         t.store_widths();
         for (c, q) in quick_edits {
             t.filters[c].quick = q;
+            t.requery();
+        }
+        for (i, q) in sigma_edits {
+            t.sigma.set_col_text(i, q);
             t.requery();
         }
         if let Some((dc, _)) = resp.header_clicked
@@ -3419,4 +3483,86 @@ impl App {
     pub fn style_row_h(&self) -> f32 {
         self.style.row_h
     }
+}
+
+/// A delimiter as the status bar shows it.
+fn delim_name(d: u8) -> String {
+    match d {
+        b'\t' => "tab".into(),
+        c => format!("'{}'", c as char),
+    }
+}
+
+/// Delimiters offered in the status bar, and how they are named there.
+pub const DELIMS: [(u8, &str); 4] = [
+    (b',', "comma ,"),
+    (b';', "semicolon ;"),
+    (b'\t', "tab"),
+    (b'|', "pipe |"),
+];
+
+/// The status bar's delimiter button; returns the delimiter picked or typed.
+fn delim_menu(ui: &mut Ui, cur: u8, custom: &mut String) -> Option<u8> {
+    let mut out = None;
+    let b = ui.menu_button(RichText::new(delim_name(cur)).weak(), |ui| {
+        ui.label(RichText::new("Split columns on").weak());
+        for (d, label) in DELIMS {
+            if ui.selectable_label(cur == d, label).clicked() {
+                out = Some(d);
+                ui.close();
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label("other:");
+            let r = ui.add(
+                egui::TextEdit::singleline(custom)
+                    .desired_width(28.0)
+                    .char_limit(2),
+            );
+            let go = ui.button("apply").clicked()
+                || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+            let one = match custom.as_str() {
+                "\\t" => Some(b'\t'),
+                s if s.len() == 1 && s != "\"" && s != "\n" && s != "\r" => s.bytes().next(),
+                _ => None,
+            };
+            if go && let Some(d) = one {
+                out = Some(d);
+                ui.close();
+            }
+        });
+    });
+    b.response
+        .on_hover_text("delimiter: click to split the columns on another character");
+    out.filter(|&d| d != cur)
+}
+
+/// `text` in `color`, with the global search's matches in the find-hit
+/// colors (detail pane, #43).
+pub(crate) fn find_job(
+    text: &str,
+    needle: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    hit: crate::theme::Pair,
+    wrap: f32,
+) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = wrap;
+    let plain = TextFormat::simple(font.clone(), color);
+    let found = TextFormat {
+        background: hit.bg.0,
+        ..TextFormat::simple(font, hit.fg.0)
+    };
+    let mut at = 0;
+    if !needle.is_empty() {
+        for m in grid::find_all(text, needle) {
+            job.append(&text[at..m.start], 0.0, plain.clone());
+            job.append(&text[m.start..m.end], 0.0, found.clone());
+            at = m.end;
+        }
+    }
+    job.append(&text[at..], 0.0, plain);
+    job
 }

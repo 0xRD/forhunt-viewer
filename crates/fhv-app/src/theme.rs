@@ -141,6 +141,11 @@ pub struct Theme {
     pub unique: Pair,
     /// Highlighted field in the detail pane.
     pub detail_highlight: Pair,
+    /// Global search (Ctrl+F) matches in the detail pane, drawn over
+    /// `detail_highlight` too (#43); absent in older user themes: the rule
+    /// palette's purple.
+    #[serde(default)]
+    pub find_hit: Option<Pair>,
     /// Group header rows of the grid (absent in older user themes: the
     /// chip colors).
     #[serde(default)]
@@ -249,6 +254,11 @@ where
 }
 
 impl Theme {
+    /// Fill and text of Ctrl+F matches in the detail pane (#43).
+    pub fn find_hit(&self) -> Pair {
+        self.find_hit.unwrap_or(self.rules.purple)
+    }
+
     /// Outline of controls at rest: at least 3:1 against the panels they
     /// sit on (WCAG 1.4.11), so a button reads as a button whatever its
     /// fill. Unless the theme sets one, `border` moved toward `text`
@@ -394,6 +404,7 @@ impl Theme {
             ("duplicate", self.duplicate),
             ("unique", self.unique),
             ("detail_highlight", self.detail_highlight),
+            ("find_hit", self.find_hit()),
             ("group_header", self.group_header.unwrap_or(self.chip)),
         ]
         .into_iter()

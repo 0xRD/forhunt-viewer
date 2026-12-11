@@ -273,7 +273,12 @@ pub struct Paint {
     cell: Vec<u16>,
     /// Per (row, file column): occurrences of the value (0: not counted).
     dup: Vec<u32>,
+    /// Per (row, file column): palette slot of a column colored by value
+    /// (`NO_HUE`: none), #40.
+    hue: Vec<u8>,
 }
+
+const NO_HUE: u8 = u8::MAX;
 
 /// Coloring state of a tab.
 #[derive(Default)]
@@ -325,14 +330,21 @@ pub fn paint(t: &mut Tab, rows: Range<u64>) {
     } = t;
     let compiled = colors.compiled.as_ref();
     let counts = dupes.ready();
+    let by_value: Vec<usize> = dupes
+        .cols
+        .iter()
+        .filter(|(c, x)| x.mode == crate::dupes::Mode::Values && **c < ncols)
+        .map(|(c, _)| *c)
+        .collect();
     let p = &mut colors.paint;
     p.first = rows.start;
     p.ncols = ncols;
     p.row.clear();
     p.cell.clear();
     p.dup.clear();
+    p.hue.clear();
     let has_rules = compiled.is_some_and(|c| !c.rules.is_empty());
-    if !has_rules && counts.is_empty() {
+    if !has_rules && counts.is_empty() && by_value.is_empty() {
         p.n = 0;
         return;
     }
@@ -341,6 +353,8 @@ pub fn paint(t: &mut Tab, rows: Range<u64>) {
     p.cell.resize(n * ncols, NONE);
     p.dup
         .resize(if counts.is_empty() { 0 } else { n * ncols }, 0);
+    p.hue
+        .resize(if by_value.is_empty() { 0 } else { n * ncols }, NO_HUE);
     let mut hits = vec![false; ncols];
     for (k, pos) in rows.enumerate() {
         let cells: Vec<&str> = (0..ncols).map(|c| cells_src.cell(pos, c)).collect();
@@ -351,6 +365,11 @@ pub fn paint(t: &mut Tab, rows: Range<u64>) {
         for (c, cnt, _) in &counts {
             if *c < ncols {
                 p.dup[k * ncols + c] = cnt.count(cells[*c]).unwrap_or(0);
+            }
+        }
+        for &c in &by_value {
+            if let Some(col) = dupes.cols.get_mut(&c) {
+                p.hue[k * ncols + c] = col.hues.of(cells[c], PALETTE.len()).unwrap_or(NO_HUE);
             }
         }
     }
@@ -486,6 +505,10 @@ pub fn cell_style(t: &Tab, row: u64, c: usize) -> CellStyle {
         1 if mode.unique() => Some(th.unique),
         n if n >= 2 && mode.duplicates() => Some(th.duplicate),
         _ => None,
+    };
+    let pair = match p.hue.get(ix).copied() {
+        Some(h) if h != NO_HUE => Some(palette(th, PALETTE[h as usize % PALETTE.len()])),
+        _ => pair,
     };
     if let Some(pair) = pair {
         st.marker = Some(pair.fg.0);

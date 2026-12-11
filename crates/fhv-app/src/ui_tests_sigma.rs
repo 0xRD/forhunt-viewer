@@ -484,3 +484,66 @@ fn detection_survives_table_cancel_and_rerun_keeps_focus() {
         a.tabs[0].job.is_none() && a.tabs[0].view.len() == 10
     });
 }
+
+/// #44: after detection the grid ends with the Sigma level and rules
+/// columns, filtered from their own fields, cleared with the others, and
+/// copied like any column.
+#[test]
+fn sigma_columns_show_filter_and_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let rules = rules_dir(dir.path());
+    let file = forhunt_csv(dir.path());
+    let mut h = harness_with(dir.path(), &file, settings_with(&rules));
+    wait(&mut h, "index and rules", |a| {
+        a.tabs[0].ready() && a.tabs[0].job.is_none() && a.sigma.ready().is_some()
+    });
+    let before = h.state().tabs[0].display_count();
+    assert!(h.query_by_label("filter Sigma rules").is_none());
+    h.get_by_label("Detect").click();
+    h.step();
+    wait(&mut h, "detection", |a| {
+        a.tabs[0].sigma.result.is_some() && !a.tabs[0].sigma.running()
+    });
+    h.run_steps(2);
+    let t = &h.state().tabs[0];
+    assert_eq!(t.display_count(), before + 2);
+    assert_eq!(t.sigma_col(before), Some(0));
+    assert_eq!(t.sigma_col(before + 1), Some(1));
+    assert_eq!(t.sigma_col(before - 1), None);
+    // Row 0 (4688 with /Enc) is high; row 1 (4624, LogonType 2) has none.
+    assert_eq!(t.sigma.paint.col(0, 0), "high");
+    assert_eq!(t.sigma.paint.col(0, 1), "Encoded PowerShell");
+    assert_eq!(t.sigma.paint.col(1, 0), "");
+    assert_eq!(t.sigma.paint.col(1, 1), "");
+    // Filter by rule title (case ignored), then by level as well. The
+    // columns come last: scroll to them.
+    crate::grid::reveal(&mut h.state_mut().tabs[0].grid, before + 1);
+    h.run_steps(3);
+    h.get_by_label("filter Sigma rules").focus();
+    h.step();
+    h.get_by_label("filter Sigma rules").type_text("network");
+    h.step();
+    wait(&mut h, "rule text", |a| {
+        a.tabs[0].job.is_none() && a.tabs[0].view.len() == 50
+    });
+    h.get_by_label("filter Sigma level").focus();
+    h.step();
+    h.get_by_label("filter Sigma level").type_text("hi");
+    h.step();
+    wait(&mut h, "both", |a| {
+        a.tabs[0].job.is_none() && a.tabs[0].view.is_empty()
+    });
+    h.get_by_label("Clear filters").click();
+    h.step();
+    wait(&mut h, "cleared", |a| {
+        a.tabs[0].job.is_none() && a.tabs[0].view.len() == 300
+    });
+    assert_eq!(
+        h.state().tabs[0].sigma.col_text,
+        [String::new(), String::new()]
+    );
+    // Copied text of the columns.
+    let res = h.state().tabs[0].sigma.result.clone().unwrap();
+    assert_eq!(crate::sigma::col_text(&res, 1, 0), "Encoded PowerShell");
+    assert_eq!(crate::sigma::col_text(&res, 0, 4), "low");
+}
