@@ -506,6 +506,9 @@ impl Tab {
         if self.tagged_only {
             all.push(Expr::Rows(Arc::new(self.tag_set())));
         }
+        if let Some(rows) = self.sigma.col_filter_rows() {
+            all.push(Expr::Rows(rows));
+        }
         if let Some(rows) = self.sigma.filter_rows() {
             all.push(if self.sigma.focus_not {
                 Expr::Not(Box::new(Expr::Rows(rows)))
@@ -1020,7 +1023,23 @@ impl Tab {
     }
 
     pub fn display_count(&self) -> usize {
-        DC_FIRST + self.order.len()
+        DC_FIRST + self.order.len() + self.sigma_cols()
+    }
+
+    /// Sigma columns shown after the file's: both once detection has run
+    /// (#44).
+    pub fn sigma_cols(&self) -> usize {
+        if self.sigma.result.is_some() {
+            crate::sigma::COLUMNS.len()
+        } else {
+            0
+        }
+    }
+
+    /// Index in [`crate::sigma::COLUMNS`] of display column `dc`.
+    pub fn sigma_col(&self, dc: usize) -> Option<usize> {
+        let i = dc.checked_sub(DC_FIRST + self.order.len())?;
+        (i < self.sigma_cols()).then_some(i)
     }
 
     /// The file column used as the row number: the detected one, unless
@@ -1139,6 +1158,12 @@ impl Tab {
                 .iter()
                 .map(|c| *self.widths.get(c).unwrap_or(&150.0)),
         );
+        for i in 0..self.sigma_cols() {
+            if self.sigma.widths[i] <= 0.0 {
+                self.sigma.widths[i] = crate::sigma::COL_WIDTHS[i];
+            }
+            w.push(self.sigma.widths[i]);
+        }
         self.grid.widths = w;
     }
 
@@ -1146,6 +1171,11 @@ impl Tab {
         for (i, &c) in self.order.iter().enumerate() {
             if let Some(&w) = self.grid.widths.get(DC_FIRST + i) {
                 self.widths.insert(c, w);
+            }
+        }
+        for i in 0..self.sigma_cols() {
+            if let Some(&w) = self.grid.widths.get(DC_FIRST + self.order.len() + i) {
+                self.sigma.widths[i] = w;
             }
         }
     }
@@ -1363,6 +1393,9 @@ impl GridSource for TabSource<'_> {
         match col {
             DC_TAG => "★",
             DC_NUM => "#",
+            _ if self.tab.sigma_col(col).is_some() => {
+                crate::sigma::COLUMNS[self.tab.sigma_col(col).unwrap_or(0)]
+            }
             _ => self
                 .tab
                 .file_col(col)
@@ -1376,6 +1409,13 @@ impl GridSource for TabSource<'_> {
             return match self.tab.sort.first() {
                 Some(k) if k.is_row() => if k.desc { " ↓" } else { " ↑" }.into(),
                 _ => String::new(),
+            };
+        }
+        if let Some(i) = self.tab.sigma_col(col) {
+            return if self.tab.sigma.col_text[i].trim().is_empty() {
+                String::new()
+            } else {
+                " ≡".into()
             };
         }
         let Some(c) = self.tab.file_col(col) else {
@@ -1405,10 +1445,22 @@ impl GridSource for TabSource<'_> {
     }
 
     fn movable(&self, col: usize) -> bool {
-        col >= DC_FIRST
+        self.tab.file_col(col).is_some()
     }
 
     fn header_tip(&self, col: usize) -> Option<String> {
+        if let Some(i) = self.tab.sigma_col(col) {
+            return Some(
+                match i {
+                    crate::sigma::COL_LEVEL => {
+                        "most severe level of the Sigma rules matching the row"
+                    }
+                    _ => "Sigma rules matching the row, most severe first",
+                }
+                .to_string()
+                    + " (empty: no detection); type in the field below to filter",
+            );
+        }
         let c = self.tab.file_col(col)?;
         let tips: Vec<String> = [
             match self.tab.kind(c) {
@@ -1512,6 +1564,10 @@ impl GridSource for TabSource<'_> {
                 .map_or("", String::as_str),
             _ => match (self.tab.file_col(col), self.slot(row)) {
                 (Some(c), Some(k)) => self.tab.rows.cell(k, c),
+                (None, Some(k)) => match self.tab.sigma_col(col) {
+                    Some(i) => self.tab.sigma.paint.col(k, i),
+                    None => "",
+                },
                 _ => "",
             },
         }
@@ -1551,6 +1607,18 @@ impl GridSource for TabSource<'_> {
     }
 
     fn cell_style(&self, row: u64, col: usize) -> crate::grid::CellStyle {
+        // The level in its color.
+        if self.tab.sigma_col(col) == Some(crate::sigma::COL_LEVEL)
+            && let Some(k) = self.slot(row)
+            && let Some(th) = self.tab.colors.theme.as_ref()
+        {
+            let lvl = self.tab.sigma.paint.level(k);
+            return crate::grid::CellStyle {
+                fg: (lvl > 0).then(|| crate::rules::palette_fg(th, crate::sigma::level_color(lvl))),
+                bold: lvl >= 4,
+                ..Default::default()
+            };
+        }
         match (self.tab.file_col(col), self.slot(row)) {
             (Some(c), Some(k)) => {
                 let mut st = crate::rules::cell_style(self.tab, k, c);

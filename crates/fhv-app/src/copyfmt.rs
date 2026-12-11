@@ -411,6 +411,8 @@ struct Reader {
     lines: Option<Arc<crate::groups::Lines>>,
     /// Coloring rules, for an HTML copy.
     styler: Option<Arc<crate::rules::Styler>>,
+    /// Detections, when the grid shows the Sigma columns (#44).
+    sigma: Option<Arc<crate::sigma::Detections>>,
 }
 
 impl Reader {
@@ -422,7 +424,14 @@ impl Reader {
             tags: Arc::new(t.tags.clone()),
             lines: t.groups.lines.clone(),
             styler: None,
+            sigma: t.sigma.result.clone(),
         }
+    }
+
+    /// Index in [`crate::sigma::COLUMNS`] of display column `dc`.
+    fn sigma_col(&self, dc: usize) -> Option<usize> {
+        let i = dc.checked_sub(DC_FIRST + self.order.len())?;
+        (self.sigma.is_some() && i < crate::sigma::COLUMNS.len()).then_some(i)
     }
 
     fn file_col(&self, dc: usize) -> Option<usize> {
@@ -435,10 +444,13 @@ impl Reader {
         match dc {
             DC_TAG => "tag".into(),
             DC_NUM => "#".into(),
-            _ => self
-                .file_col(dc)
-                .and_then(|c| self.table.columns.get(c).cloned())
-                .unwrap_or_default(),
+            _ => match self.sigma_col(dc) {
+                Some(i) => crate::sigma::COLUMNS[i].into(),
+                None => self
+                    .file_col(dc)
+                    .and_then(|c| self.table.columns.get(c).cloned())
+                    .unwrap_or_default(),
+            },
         }
     }
 
@@ -475,9 +487,12 @@ impl Reader {
                                 None => String::new(),
                             },
                             DC_NUM => (r as u64 + 1).to_string(),
-                            _ => self
-                                .file_col(dc)
-                                .map_or(String::new(), |c| buf.cell(k as u64, c).to_string()),
+                            _ => match (self.sigma_col(dc), &self.sigma) {
+                                (Some(i), Some(res)) => crate::sigma::col_text(res, i, r),
+                                _ => self
+                                    .file_col(dc)
+                                    .map_or(String::new(), |c| buf.cell(k as u64, c).to_string()),
+                            },
                         }
                     })
                     .collect();
@@ -659,6 +674,10 @@ fn single_cell(t: &mut Tab) -> Option<String> {
     Some(match dc {
         DC_TAG => t.tags.get(&r).cloned().unwrap_or_default(),
         DC_NUM => (r as u64 + 1).to_string(),
+        _ if t.sigma_col(dc).is_some() => {
+            let res = t.sigma.result.as_ref()?;
+            crate::sigma::col_text(res, t.sigma_col(dc)?, r)
+        }
         _ => match (t.file_col(dc), t.table.row_fields(r as u64)) {
             (Some(c), Ok(f)) => f.get(c).cloned().unwrap_or_default(),
             _ => return None,

@@ -44,6 +44,10 @@
     "bg": "#404000",
     "fg": "#ffffff"
   },
+  "find_hit": {
+    "bg": "#7a0048",
+    "fg": "#ffffff"
+  },
   "group_header": {
     "bg": "#1a2a40",
     "fg": "#ffffff"

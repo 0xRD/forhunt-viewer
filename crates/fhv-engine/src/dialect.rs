@@ -192,11 +192,31 @@ fn sample_rows<'a>(t: &Tables, sample: &'a [u8], whole: bool) -> Vec<&'a [u8]> {
     rows
 }
 
+/// The delimiter a file extension names: `.psv` pipes, `.tsv` / `.tab`
+/// tabs (#42).
+pub fn delim_of_ext(path: &std::path::Path) -> Option<u8> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "psv" => Some(b'|'),
+        "tsv" | "tab" => Some(b'\t'),
+        _ => None,
+    }
+}
+
 /// Detects delimiter, header and line endings from a UTF-8 sample of the
 /// head of the file.
 pub fn sniff(sample: &[u8], whole: bool) -> Dialect {
+    sniff_hinted(sample, whole, None)
+}
+
+/// [`sniff`], where `hint` (the delimiter the file's extension names) wins
+/// when it splits the rows at least as consistently as the best candidate,
+/// even into fewer fields: a pipe-separated file whose messages hold commas
+/// stays pipe-separated.
+pub fn sniff_hinted(sample: &[u8], whole: bool, hint: Option<u8>) -> Dialect {
     let quote = Some(b'"');
     let mut best: Option<(u32, usize, u8)> = None; // (consistency per mille, fields, delim)
+    let mut hinted: Option<(u32, usize, u8)> = None;
     let mut spans: Vec<Span> = Vec::new();
     for &d in CANDIDATES {
         let t = Tables::new(d, quote);
@@ -222,9 +242,17 @@ pub fn sniff(sample: &[u8], whole: bool) -> Dialect {
         }
         let consistency = (mode_n * 1000 / counts.len()) as u32;
         let cand = (consistency, mode, d);
+        if hint == Some(d) {
+            hinted = Some(cand);
+        }
         if best.is_none_or(|b| (cand.0, cand.1) > (b.0, b.1)) {
             best = Some(cand);
         }
+    }
+    if let (Some(h), Some(b)) = (hinted, best)
+        && h.0 >= b.0
+    {
+        best = Some(h);
     }
     let delim = best.map(|b| b.2).unwrap_or(b',');
     let t = Tables::new(delim, quote);
@@ -402,5 +430,21 @@ mod tests {
         let d = sniff(b"1,2024-03-11 10:00:00,x\n2,2024-03-11 10:00:01,y\n", true);
         assert!(!d.header);
         assert!(sniff(b"a,b\r\n1,2\r\n", true).crlf);
+    }
+
+    #[test]
+    fn extension_hint() {
+        // Every line holds two commas: commas split as consistently as
+        // pipes, into more fields.
+        let s = b"user|message, detail, more\nalice|logon, ok, a\nbob|logoff, ok, b\n";
+        assert_eq!(sniff(s, true).delim, b',');
+        assert_eq!(sniff_hinted(s, true, Some(b'|')).delim, b'|');
+        // A hint the content does not support loses.
+        let s = b"a,b,c\n1,2,3\n4,5,6\n";
+        assert_eq!(sniff_hinted(s, true, Some(b'|')).delim, b',');
+        let p = std::path::Path::new;
+        assert_eq!(delim_of_ext(p("x/log.PSV")), Some(b'|'));
+        assert_eq!(delim_of_ext(p("log.tsv")), Some(b'\t'));
+        assert_eq!(delim_of_ext(p("log.csv")), None);
     }
 }

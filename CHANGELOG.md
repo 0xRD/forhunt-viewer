@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.10.0 (2026-12-11)
+
+Five issues from a review (#40-#44).
+
+- **Color each value** (#40): a mode of *Highlight duplicates / unique* that
+  gives each distinct value of a column its own color, the same wherever it
+  appears.
+- **Filter row** (#41): the "contains" field of a column stays while any part
+  of the column is on screen (it disappeared as soon as the column was cut
+  at an edge, and never showed on a column wider than the window).
+- **Delimiter** (#42): click it in the status bar to split the columns on
+  another delimiter (comma, semicolon, tab, pipe or any character) at once.
+  A `.psv` file is read as pipe-separated (`.tsv` / `.tab` as tab-separated)
+  even when its lines hold as many commas.
+- **Detail pane** (#43): Ctrl+F matches are drawn in a color of their own,
+  which stands out on the highlighted field's yellow too (themes: `find_hit`).
+- **Sigma columns** (#44): after detection the grid ends with *Sigma level*
+  and *Sigma rules*, filtered from the filter row and copied like the file's
+  columns.
+
 ## 0.9.2 (2026-11-27)
 
 Five issues from a review (#33-#37).

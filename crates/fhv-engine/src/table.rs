@@ -261,7 +261,7 @@ impl Table {
         let whole = file_len <= SNIFF_BYTES;
         let dialect = opts
             .dialect
-            .unwrap_or_else(|| dialect::sniff(&sample, whole));
+            .unwrap_or_else(|| dialect::sniff_hinted(&sample, whole, dialect::delim_of_ext(path)));
         let header_guessed =
             opts.dialect.is_none() && dialect::header_guessed(&sample, whole, &dialect);
         let tables = Tables::new(dialect.delim, dialect.quote);
