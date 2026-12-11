@@ -192,8 +192,11 @@ version.
     row's most severe level, in its color) and **Sigma rules** (the titles,
     most severe first), empty on rows without a detection. Type in their
     filter-row fields to keep the rows whose level or rule titles contain the
-    text (case ignored); *Clear filters* clears them. They are copied like any
-    column (not exported, not sorted).
+    text (case ignored); *Clear filters* clears them. The global search
+    (Ctrl+F) finds their text too. Click the *Sigma level* header to sort by
+    level: most severe first, then the reverse, then off (rows of one level
+    stay in file order; a column sort replaces it). They are copied like any
+    column (not exported).
   - The **detail pane** lists the selected row's rules, one short entry
     each: level, title and author (the rule licence asks for it), in a list
     that scrolls so the row's fields stay in view. Hover an entry for the

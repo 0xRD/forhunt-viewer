@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
@@ -546,4 +547,117 @@ fn sigma_columns_show_filter_and_copy() {
     let res = h.state().tabs[0].sigma.result.clone().unwrap();
     assert_eq!(crate::sigma::col_text(&res, 1, 0), "Encoded PowerShell");
     assert_eq!(crate::sigma::col_text(&res, 0, 4), "low");
+}
+
+/// #44 follow-up: the global search also finds the Sigma columns' text, and
+/// a click on the Sigma level header sorts by level (most severe first, the
+/// reverse, off).
+#[test]
+fn sigma_columns_in_search_and_sort() {
+    let dir = tempfile::tempdir().unwrap();
+    let rules = rules_dir(dir.path());
+    let file = forhunt_csv(dir.path());
+    let mut h = harness_with(dir.path(), &file, settings_with(&rules));
+    wait(&mut h, "index and rules", |a| {
+        a.tabs[0].ready() && a.tabs[0].job.is_none() && a.sigma.ready().is_some()
+    });
+    let before = h.state().tabs[0].display_count();
+    // Searched before detection: no row holds "network logon".
+    h.get_by_label("Search").focus();
+    h.step();
+    h.get_by_label("Search").type_text("network logon");
+    h.step();
+    wait(&mut h, "no hit", |a| {
+        a.tabs[0].job.is_none() && a.tabs[0].search_hits.as_ref().is_some_and(|b| b.is_empty())
+    });
+    // Detection: the search runs again and finds the rule's 50 rows; "only
+    // matches" (on by default) keeps them.
+    h.get_by_label("Detect").click();
+    h.step();
+    wait(&mut h, "search over the new columns", |a| {
+        let t = &a.tabs[0];
+        t.sigma.result.is_some()
+            && t.job.is_none()
+            && t.search_hits.as_ref().is_some_and(|b| b.len() == 50)
+            && t.view.len() == 50
+    });
+    // A level name is found too.
+    h.get_by_label("Search").focus();
+    h.step();
+    // (Set directly: the search box requeries on a change.)
+    h.state_mut().tabs[0].search = "high".into();
+    h.state_mut().tabs[0].requery();
+    h.step();
+    wait(&mut h, "level", |a| {
+        a.tabs[0].job.is_none()
+            && a.tabs[0]
+                .search_hits
+                .as_ref()
+                .is_some_and(|b| b.len() == 10)
+            && a.tabs[0].view.len() == 10
+    });
+    h.state_mut().tabs[0].search.clear();
+    h.state_mut().tabs[0].requery();
+    h.step();
+    wait(&mut h, "all rows", |a| {
+        a.tabs[0].job.is_none() && a.tabs[0].view.len() == 300
+    });
+    // Sort: click the Sigma level header.
+    crate::grid::reveal(&mut h.state_mut().tabs[0].grid, before + 1);
+    h.run_steps(3);
+    let click_header = |h: &mut Harness<'static, App>| {
+        let (x0, x1) = h.state().tabs[0].grid.col_x[before];
+        let p = egui::pos2((x0 + x1) / 2.0, h.state().tabs[0].grid.header_y);
+        for e in [
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ] {
+            h.input_mut().events.push(e);
+            h.step();
+        }
+    };
+    let levels = |a: &App| -> Vec<u8> {
+        let t = &a.tabs[0];
+        let res = t.sigma.result.as_ref().unwrap();
+        (0..t.view.len())
+            .map(|p| res.row_level(t.view.row_at(p).unwrap()))
+            .collect()
+    };
+    click_header(&mut h);
+    wait(&mut h, "most severe first", |a| {
+        a.tabs[0].job.is_none() && a.tabs[0].view.order.is_some()
+    });
+    assert_eq!(h.state().tabs[0].sigma_sort, Some(true));
+    let l = levels(h.state());
+    assert!(l[..10].iter().all(|&x| x == 4), "{:?}", &l[..12]);
+    assert!(l[10..60].iter().all(|&x| x == 2));
+    assert!(l[60..].iter().all(|&x| x == 0));
+    // File order within a level.
+    let t = &h.state().tabs[0];
+    let first: Vec<u32> = (0..10).map(|p| t.view.row_at(p).unwrap()).collect();
+    assert!(first.windows(2).all(|w| w[0] < w[1]));
+    click_header(&mut h);
+    wait(&mut h, "reverse", |a| {
+        a.tabs[0].job.is_none() && a.tabs[0].sigma_sort == Some(false) && levels(a)[299] == 4
+    });
+    assert_eq!(levels(h.state())[0], 0);
+    // A column sort replaces it.
+    h.state_mut().tabs[0].sort = vec![fhv_engine::SortKey { col: 0, desc: true }];
+    h.state_mut().tabs[0].requery();
+    wait(&mut h, "column sort", |a| {
+        a.tabs[0].job.is_none()
+            && a.tabs[0].sigma_sort.is_none()
+            && a.tabs[0].view.row_at(0) == Some(299)
+    });
 }

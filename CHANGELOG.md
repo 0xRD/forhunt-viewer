@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.1 (2026-12-11)
+
+Follow-up of #44.
+
+- The global search (Ctrl+F, *only matches*) also finds the text of the
+  *Sigma level* and *Sigma rules* columns, and searches again when a
+  detection finishes.
+- Click the *Sigma level* header to sort by level: most severe first, the
+  reverse, off. Instant on any file size (no sort job).
+
 ## 0.10.0 (2026-12-11)
 
 Five issues from a review (#40-#44).
