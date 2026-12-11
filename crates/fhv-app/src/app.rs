@@ -1045,10 +1045,14 @@ impl App {
                 t.requery();
             }
             if ui
-                .add_enabled(!t.sort.is_empty(), egui::Button::new("Clear sort"))
+                .add_enabled(
+                    !t.sort.is_empty() || t.sigma_sort.is_some(),
+                    egui::Button::new("Clear sort"),
+                )
                 .clicked()
             {
                 t.sort.clear();
+                t.sigma_sort = None;
                 t.requery();
             }
             ui.separator();
@@ -1203,6 +1207,14 @@ impl App {
                         })
                         .collect();
                     ui.label(RichText::new(format!("sorted by {}", s.join(", "))).weak());
+                } else if let Some(desc) = t.sigma_sort {
+                    ui.label(
+                        RichText::new(format!(
+                            "sorted by Sigma level {}",
+                            if desc { "↓" } else { "↑" }
+                        ))
+                        .weak(),
+                    );
                 }
             }
         });
@@ -1895,6 +1907,20 @@ impl App {
                 Some(k) if k.is_row() => vec![SortKey::row(true)],
                 _ => vec![SortKey::row(false)],
             };
+            t.requery();
+        }
+        // The Sigma level column: most severe first, the reverse, off
+        // (#44), alone like the # column.
+        if let Some((dc, _)) = resp.header_clicked
+            && t.sigma_col(dc) == Some(crate::sigma::COL_LEVEL)
+            && ready
+        {
+            t.sigma_sort = match t.sigma_sort {
+                None => Some(true),
+                Some(true) => Some(false),
+                Some(false) => None,
+            };
+            t.sort.clear();
             t.requery();
         }
         if let Some((dc, shift)) = resp.header_clicked

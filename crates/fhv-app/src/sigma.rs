@@ -26,6 +26,7 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use crate::tab::Tab;
+use fhv_engine::View;
 
 pub const LICENSE_URL: &str = "https://github.com/SigmaHQ/Detection-Rule-License";
 /// What was downloaded, written beside the rules.
@@ -1024,6 +1025,26 @@ pub const COL_LEVEL: usize = 0;
 /// Initial widths of [`COLUMNS`].
 pub const COL_WIDTHS: [f32; 2] = [100.0, 320.0];
 
+/// The rows of `v` by most severe level (`desc`: critical first, rows
+/// without a detection last; else the reverse), in file order within a
+/// level (#44). Linear: no sort, a pass over the level row sets.
+pub fn order_by_level(v: &View, res: &Detections, desc: bool) -> View {
+    let mut groups: Vec<RoaringBitmap> = (1..=5).rev().map(|l| &*v.rows & &res.level[l]).collect();
+    let detected = groups.iter().fold(RoaringBitmap::new(), |a, b| a | b);
+    groups.push(&*v.rows - &detected);
+    if !desc {
+        groups.reverse();
+    }
+    let mut order = Vec::with_capacity(v.rows.len() as usize);
+    for g in &groups {
+        order.extend(g.iter());
+    }
+    View {
+        rows: v.rows.clone(),
+        order: Some(Arc::new(order)),
+    }
+}
+
 /// Text of Sigma column `i` for a data row.
 pub fn col_text(res: &Detections, i: usize, row: u32) -> String {
     match i {
@@ -1060,6 +1081,9 @@ pub struct TabSigma {
     col_rows: Option<Arc<RoaringBitmap>>,
     /// Widths of [`COLUMNS`] in the grid (0: not set yet).
     pub widths: [f32; 2],
+    /// Rows whose Sigma columns contain the global search text, and that
+    /// text (#44).
+    find: Option<(String, Arc<RoaringBitmap>)>,
 }
 
 impl TabSigma {
@@ -1139,6 +1163,43 @@ impl TabSigma {
             });
         }
         self.col_rows = out.map(Arc::new);
+    }
+
+    /// Rows whose Sigma columns contain `needle` (case ignored), for the
+    /// global search: kept until the needle or the results change.
+    pub fn update_find(&mut self, needle: &str) {
+        if self.find.as_ref().is_some_and(|(n, _)| n == needle) {
+            return;
+        }
+        self.find = None;
+        let Some(res) = &self.result else { return };
+        let n = needle.to_lowercase();
+        if n.is_empty() {
+            return;
+        }
+        let mut b = RoaringBitmap::new();
+        for (name, rows) in LEVELS.iter().zip(&res.level).skip(1) {
+            if name.contains(&n) {
+                b |= rows;
+            }
+        }
+        let rules = res.set.rules();
+        for (r, rows) in &res.hits {
+            if rules[*r as usize].title.to_lowercase().contains(&n) {
+                b |= rows;
+            }
+        }
+        if !b.is_empty() {
+            self.find = Some((needle.to_string(), Arc::new(b)));
+        }
+    }
+
+    /// Rows whose Sigma columns contain `needle` (see [`Self::update_find`]).
+    pub fn find_rows(&self, needle: &str) -> Option<Arc<RoaringBitmap>> {
+        match &self.find {
+            Some((n, b)) if n == needle => Some(b.clone()),
+            _ => None,
+        }
     }
 
     /// Rows the Sigma columns' filters keep (a term of the tab's query).
@@ -1257,6 +1318,19 @@ pub fn poll(t: &mut Tab) -> bool {
                     t.sigma.update_col_rows();
                     if col_filter {
                         t.requery();
+                    }
+                    // Sorted by level: by the new levels.
+                    if t.sigma_sort.is_some() {
+                        t.requery();
+                    }
+                    // The global search covers the new columns: search again.
+                    t.sigma.find = None;
+                    if !t.search.is_empty() {
+                        t.sigma.update_find(&t.search.clone());
+                        t.hits_for.clear();
+                        if t.search_filter {
+                            t.requery();
+                        }
                     }
                     if t.sigma.focus.is_some() {
                         t.sigma.set_focus(focus);

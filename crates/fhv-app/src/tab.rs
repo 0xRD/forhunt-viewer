@@ -143,6 +143,8 @@ pub struct Job {
     pub query: Option<Query>,
     /// Group levels of a query job.
     pub groups: Vec<fhv_engine::group::Level>,
+    /// Sigma sort of a query job.
+    sigma_sort: Option<(bool, usize)>,
 }
 
 /// (data row, number column) and the number shown.
@@ -167,11 +169,15 @@ pub struct Tab {
     /// The global search also filters rows (else it only highlights).
     pub search_filter: bool,
     pub search_hits: Option<Arc<RoaringBitmap>>,
-    hits_for: String,
+    pub(crate) hits_for: String,
     pub tagged_only: bool,
     pub bad_only: bool,
     pub tags: BTreeMap<u32, String>,
     pub sort: Vec<SortKey>,
+    /// Sort by Sigma level (true: most severe first), alone (#44).
+    pub sigma_sort: Option<bool>,
+    /// The Sigma sort of the view shown, with the results it used.
+    sigma_sorted: Option<(bool, usize)>,
     pub view: View,
     view_gen: u64,
     pub job: Option<Job>,
@@ -310,6 +316,8 @@ impl Tab {
             bad_only: false,
             tags: BTreeMap::new(),
             sort: Vec::new(),
+            sigma_sort: None,
+            sigma_sorted: None,
             view: View::default(),
             view_gen: 0,
             job: None,
@@ -497,11 +505,16 @@ impl Tab {
             all.push(crate::querybar::to_utc(self, q.clone()));
         }
         if self.search_filter && !self.search.is_empty() {
-            all.push(Expr::Pred(Pred {
+            let pred = Expr::Pred(Pred {
                 target: Target::Any,
                 op: Op::Contains(self.search.clone()),
                 case_sensitive: false,
-            }));
+            });
+            // The Sigma columns too (#44).
+            all.push(match self.sigma.find_rows(&self.search) {
+                Some(rows) => Expr::Or(vec![pred, Expr::Rows(rows)]),
+                None => pred,
+            });
         }
         if self.tagged_only {
             all.push(Expr::Rows(Arc::new(self.tag_set())));
@@ -608,6 +621,7 @@ impl Tab {
             rx,
             query,
             groups: Vec::new(),
+            sigma_sort: None,
         });
     }
 
@@ -699,6 +713,7 @@ impl Tab {
     fn view_is_current(&mut self, what: &str) -> bool {
         if self.pending
             || self.last_query.as_ref() != Some(&self.query())
+            || self.sigma_sorted != self.sigma_sort_key()
             || self.groups.levels != self.groups.applied
         {
             self.status = Some(format!(
@@ -745,14 +760,19 @@ impl Tab {
         let engine = self.engine.clone();
         let needle = self.search.clone();
         self.hits_for = needle.clone();
+        self.sigma.update_find(&needle);
+        let sigma = self.sigma.find_rows(&needle);
         self.spawn(JobKind::Search, None, move || {
-            let b = engine
+            let mut b = engine
                 .eval(&Expr::Pred(Pred {
                     target: Target::Any,
                     op: Op::Contains(needle),
                     case_sensitive: false,
                 }))
                 .map_err(|e| e.to_string())?;
+            if let Some(rows) = sigma {
+                b |= &*rows;
+            }
             Ok(JobResult::Hits(b))
         });
     }
@@ -808,8 +828,11 @@ impl Tab {
                         Ok(JobResult::View(v, counts, grouped)) => {
                             self.excluded = counts.into_iter().collect();
                             let sel_row = self.grid.selected.and_then(|p| self.row_at(p));
-                            let (q, levels) =
-                                job.map_or((None, Vec::new()), |j| (j.query, j.groups));
+                            let (q, levels, sigma_sorted) = job
+                                .map_or((None, Vec::new(), None), |j| {
+                                    (j.query, j.groups, j.sigma_sort)
+                                });
+                            self.sigma_sorted = sigma_sorted;
                             let mut tree = None;
                             self.groups.warning = None;
                             self.view = match grouped {
@@ -888,6 +911,7 @@ impl Tab {
         // Typing: wait for a pause, and stop work the new input supersedes.
         if self.search != self.search_seen {
             self.search_seen = self.search.clone();
+            self.sigma.update_find(&self.search);
             self.changed_at = Instant::now();
         }
         let settled = self.changed_at.elapsed() >= std::time::Duration::from_millis(250);
@@ -904,10 +928,17 @@ impl Tab {
         if self.ready() && self.job.is_none() && settled {
             if self.pending {
                 self.pending = false;
+                // A sort by columns replaces the Sigma sort.
+                if !self.sort.is_empty() {
+                    self.sigma_sort = None;
+                }
                 let q = self.query();
                 let levels = self.groups.levels.clone();
+                let sigma_sort = self.sigma_sort_key();
+                let sigma_res = self.sigma.result.clone().filter(|_| sigma_sort.is_some());
                 if self.last_query.as_ref() != Some(&q)
                     || self.groups.applied != levels
+                    || self.sigma_sorted != sigma_sort
                     || self.view.is_empty() && self.table.row_count() > 0
                 {
                     let engine = self.engine.clone();
@@ -918,7 +949,11 @@ impl Tab {
                         .groups
                         .base
                         .as_ref()
-                        .filter(|(bq, _)| *bq == q && self.last_query.as_ref() == Some(&q))
+                        .filter(|(bq, _)| {
+                            *bq == q
+                                && self.last_query.as_ref() == Some(&q)
+                                && self.sigma_sorted == sigma_sort
+                        })
                         .map(|(_, v)| v.clone());
                     let done = self.groups.done.clone();
                     done.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -927,7 +962,14 @@ impl Tab {
                         let v = match base {
                             Some(v) => v,
                             None => {
-                                fhv_engine::view::run(&engine, &q2).map_err(|e| e.to_string())?
+                                let v = fhv_engine::view::run(&engine, &q2)
+                                    .map_err(|e| e.to_string())?;
+                                match (&sigma_res, sigma_sort) {
+                                    (Some(res), Some((desc, _))) => {
+                                        crate::sigma::order_by_level(&v, res, desc)
+                                    }
+                                    _ => v,
+                                }
                             }
                         };
                         let mut counts = Vec::new();
@@ -950,6 +992,7 @@ impl Tab {
                     });
                     if let Some(j) = &mut self.job {
                         j.groups = levels;
+                        j.sigma_sort = sigma_sort;
                     }
                 }
             } else if !self.search.is_empty() && self.hits_for != self.search {
@@ -1034,6 +1077,12 @@ impl Tab {
         } else {
             0
         }
+    }
+
+    /// The Sigma sort wanted, with the results it sorts by (their address).
+    pub fn sigma_sort_key(&self) -> Option<(bool, usize)> {
+        let res = self.sigma.result.as_ref()?;
+        self.sigma_sort.map(|d| (d, Arc::as_ptr(res) as usize))
     }
 
     /// Index in [`crate::sigma::COLUMNS`] of display column `dc`.
@@ -1412,11 +1461,16 @@ impl GridSource for TabSource<'_> {
             };
         }
         if let Some(i) = self.tab.sigma_col(col) {
-            return if self.tab.sigma.col_text[i].trim().is_empty() {
-                String::new()
-            } else {
-                " ≡".into()
-            };
+            let mut s = String::new();
+            if i == crate::sigma::COL_LEVEL
+                && let Some(desc) = self.tab.sigma_sort
+            {
+                s.push_str(if desc { " ↓" } else { " ↑" });
+            }
+            if !self.tab.sigma.col_text[i].trim().is_empty() {
+                s.push_str(" ≡");
+            }
+            return s;
         }
         let Some(c) = self.tab.file_col(col) else {
             return String::new();
@@ -1453,7 +1507,7 @@ impl GridSource for TabSource<'_> {
             return Some(
                 match i {
                     crate::sigma::COL_LEVEL => {
-                        "most severe level of the Sigma rules matching the row"
+                        "most severe level of the Sigma rules matching the row; click to sort by it"
                     }
                     _ => "Sigma rules matching the row, most severe first",
                 }
