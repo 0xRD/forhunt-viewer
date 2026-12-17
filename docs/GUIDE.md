@@ -474,6 +474,7 @@ TargetUserName is not blank AND NOT (IpAddress = "-" OR IpAddress = "::1")
 | click / Shift+click a header | sort / add a sort column |
 | Left / Right on a group header, click its arrow, double-click it | close / open the group |
 | right click | header and cell menus |
+| middle-button drag in the grid | pan left / right and up / down |
 | Esc | cancel the running operation |
 | Ctrl+= / Ctrl+- / Ctrl+0, Ctrl+wheel | grid font larger / smaller / default size |
 

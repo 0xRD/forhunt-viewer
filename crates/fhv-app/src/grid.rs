@@ -11,8 +11,8 @@
 use std::ops::Range;
 
 use eframe::egui::{
-    Align2, Color32, CursorIcon, FontId, Id, Key, KeyboardShortcut, Modifiers, Pos2, Rect,
-    Response, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    Align2, Color32, CursorIcon, FontId, Id, Key, KeyboardShortcut, Modifiers, PointerButton, Pos2,
+    Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 
 use crate::selection::{CellSel, RowSel};
@@ -437,6 +437,13 @@ pub fn show(
         if outer.hovered() {
             state.top -= scroll.y as f64 / st.row_h as f64;
             state.scroll_x -= scroll.x;
+        }
+        // Middle-button drag pans the grid: the content follows the pointer.
+        if outer.dragged_by(PointerButton::Middle) {
+            let d = outer.drag_delta();
+            state.scroll_x -= d.x;
+            state.top -= d.y as f64 / st.row_h as f64;
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         }
         let [down, up, pgdn, pgup, home, end, mut left, mut right] = keys;
         // Left / right close / open the selected group header.
