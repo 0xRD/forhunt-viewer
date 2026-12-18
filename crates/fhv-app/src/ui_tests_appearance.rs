@@ -224,6 +224,26 @@ fn grid_follows_the_font_size() {
         h.run_ok();
         let top = h.state().tabs[0].grid.top;
         assert!((top - 7.0).abs() < 0.05, "size {size}: top {top}");
+        // Dragging up with the middle button pans down by the rows dragged.
+        let mid = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Middle,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let p0 = egui::pos2(x, body.min.y + row_h * 8.0);
+        h.event(egui::Event::PointerMoved(p0));
+        h.event(mid(p0, true));
+        h.run_ok();
+        for i in 1..=6 {
+            let p = p0 - egui::vec2(0.0, row_h * i as f32 / 2.0);
+            h.event(egui::Event::PointerMoved(p));
+            h.run_ok();
+        }
+        h.event(mid(p0 - egui::vec2(0.0, row_h * 3.0), false));
+        h.run_ok();
+        let top = h.state().tabs[0].grid.top;
+        assert!((top - 10.0).abs() < 0.05, "size {size}: middle drag top {top}");
         // The first visible rows are where the clicks land.
         h.state_mut().tabs[0].grid.top = 7.0;
         h.step();
