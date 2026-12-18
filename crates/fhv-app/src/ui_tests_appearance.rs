@@ -243,7 +243,10 @@ fn grid_follows_the_font_size() {
         h.event(mid(p0 - egui::vec2(0.0, row_h * 3.0), false));
         h.run_ok();
         let top = h.state().tabs[0].grid.top;
-        assert!((top - 10.0).abs() < 0.05, "size {size}: middle drag top {top}");
+        assert!(
+            (top - 10.0).abs() < 0.05,
+            "size {size}: middle drag top {top}"
+        );
         // The first visible rows are where the clicks land.
         h.state_mut().tabs[0].grid.top = 7.0;
         h.step();
