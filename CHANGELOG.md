@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.2 (2026-12-18)
+
+- **Pan the grid** (#47): hold the middle mouse button and drag to move the
+  grid left / right and up / down; the content follows the pointer.
+  Thanks @HermessNRJ.
+
 ## 0.10.1 (2026-12-11)
 
 Follow-up of #44.
