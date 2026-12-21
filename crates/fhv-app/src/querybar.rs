@@ -31,6 +31,8 @@ pub struct QueryState {
     pub focus: bool,
     suggest: (usize, Vec<String>),
     suggest_for: Option<String>,
+    /// The suggestion Tab takes.
+    pick: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +59,13 @@ pub fn state_text(t: &Tab, default_cs: bool) -> String {
         return String::new();
     }
     query::print(&Expr::And(terms), &t.table.columns, default_cs).unwrap_or_default()
+}
+
+/// Puts a query at the top of the history.
+pub fn remember(settings: &mut Settings, q: String) {
+    settings.query_history.retain(|h| *h != q);
+    settings.query_history.insert(0, q);
+    settings.query_history.truncate(HISTORY_MAX);
 }
 
 /// Time operands of `e` rewritten in UTC, as the condition editor's are.
@@ -201,13 +210,15 @@ fn submit(t: &mut Tab, settings: &mut Settings) {
             t.query.dirty = false;
             let q = text.trim().to_string();
             if !q.is_empty() {
-                settings.query_history.retain(|h| *h != q);
-                settings.query_history.insert(0, q);
-                settings.query_history.truncate(HISTORY_MAX);
+                remember(settings, q);
                 settings.save();
             }
         }
-        Err(e) => t.query.error = Some(e),
+        Err(e) => {
+            t.query.error = Some(e);
+            // Fix it at once: Enter had left the field.
+            t.query.focus = true;
+        }
     }
 }
 
@@ -317,30 +328,41 @@ pub fn ui(ui: &mut Ui, t: &mut Tab, settings: &mut Settings) {
     if had_focus && t.query.suggest_for.as_deref() != Some(t.query.text.as_str()) {
         t.query.suggest = query::complete(&t.query.text, &t.table.columns);
         t.query.suggest_for = Some(t.query.text.clone());
+        t.query.pick = 0;
     }
-    let tab_key = had_focus
-        && !t.query.suggest.1.is_empty()
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
-    if tab_key {
-        let first = t.query.suggest.1[0].clone();
-        accept(ui, t, id, &first);
-    }
-    ui.horizontal(|ui| {
-        let lbl = ui.label("Query");
-        if ui
-            .toggle_value(&mut settings.query_case_sensitive, "Aa")
-            .on_hover_text(
-                "match case in conditions without cs / ci (end a condition with cs or ci \
-                 to choose for that condition)",
-            )
-            .changed()
-        {
-            t.query.stale = true;
-            settings.save();
+    // Suggestions: the arrows move in the list, Tab takes the marked one.
+    const SHOWN: usize = 10;
+    let n = t.query.suggest.1.len().min(SHOWN);
+    if had_focus && n > 0 && t.query.error.is_none() {
+        let (down, up, tab) = ui.input_mut(|i| {
+            let mut key = |k| i.consume_key(egui::Modifiers::NONE, k);
+            (key(Key::ArrowDown), key(Key::ArrowUp), key(Key::Tab))
+        });
+        if down {
+            t.query.pick = (t.query.pick + 1) % n;
         }
-        let w = (ui.available_width() - 150.0).max(200.0);
+        if up {
+            t.query.pick = (t.query.pick + n - 1) % n;
+        }
+        if tab {
+            let item = t.query.suggest.1[t.query.pick.min(n - 1)].clone();
+            accept(ui, t, id, &item);
+        }
+    }
+    let field = ui.horizontal(|ui| {
+        let lbl = crate::widgets::field_name(ui, "Query");
+        // The buttons after the field end at the right edge.
+        let after: f32 = ["Aa", "Apply", "History"]
+            .iter()
+            .map(|b| crate::widgets::button_width(ui, b) + ui.spacing().item_spacing.x)
+            .sum();
+        let w = (ui.available_width() - after.ceil()).max(160.0);
         // Syntax colors (#37), and the part the parser cannot read
         // underlined as you type.
+        let hint = format!(
+            "Channel = Security AND (EventID in (4624, 4625) OR NOT User startswith SYSTEM)   ({})",
+            crate::widgets::cmd(ui.ctx(), Key::L)
+        );
         let columns = &t.table.columns;
         let cs = settings.query_case_sensitive;
         let th = crate::theme::current(ui.ctx());
@@ -361,10 +383,7 @@ pub fn ui(ui: &mut Ui, t: &mut Tab, settings: &mut Settings) {
                         ..Default::default()
                     })
                     .font(egui::TextStyle::Monospace)
-                    .hint_text(
-                        "Channel = Security AND (EventID in (4624, 4625) OR NOT User \
-                         startswith SYSTEM)   (Ctrl+L)",
-                    )
+                    .hint_text(hint)
                     .desired_width(w),
             )
             .labelled_by(lbl.id);
@@ -383,6 +402,17 @@ pub fn ui(ui: &mut Ui, t: &mut Tab, settings: &mut Settings) {
             t.query.stale = true;
         }
         if ui
+            .toggle_value(&mut settings.query_case_sensitive, "Aa")
+            .on_hover_text(
+                "match case in conditions without cs / ci (end a condition with cs or ci \
+                 to choose for that condition)",
+            )
+            .changed()
+        {
+            t.query.stale = true;
+            settings.save();
+        }
+        if ui
             .button("Apply")
             .on_hover_text("apply the query (Enter); Esc goes back to the filters in force")
             .clicked()
@@ -390,57 +420,84 @@ pub fn ui(ui: &mut Ui, t: &mut Tab, settings: &mut Settings) {
         {
             submit(t, settings);
         }
-        ui.menu_button("History", |ui| {
+        crate::widgets::menu_button(ui, "History", |ui| {
             if settings.query_history.is_empty() {
-                ui.label(RichText::new("no query applied yet").weak());
+                crate::widgets::menu_title(ui, "No query applied yet");
             }
             for q in settings.query_history.clone() {
-                if ui.button(RichText::new(&q).monospace()).clicked() {
+                if ui
+                    .add(egui::Button::new(RichText::new(&q).monospace()).truncate())
+                    .on_hover_text(&q)
+                    .clicked()
+                {
                     t.query.text = q;
                     submit(t, settings);
                     ui.close();
                 }
             }
         });
-    });
+        r.rect
+    })
+    .inner;
+    // Errors and suggestions float under the field: the grid does not move
+    // while a query is typed.
     if let Some(e) = &t.query.error {
         let msg = format!("{e}. The filters are unchanged.");
-        match e {
-            QueryError::Parse(p) => {
-                let n = t
-                    .query
-                    .text
-                    .get(p.at..p.at + p.len)
-                    .map_or(1, |s| s.chars().count().max(1));
-                let caret = format!("{}{}", " ".repeat(p.col + 6), "^".repeat(n));
-                ui.label(
-                    RichText::new(format!("Query {}\n{caret}", t.query.text))
-                        .monospace()
-                        .color(ui.visuals().error_fg_color),
-                );
-            }
-            QueryError::Invalid(_) => {}
+        let mut close = false;
+        below(ui, id.with("error"), field, |ui| {
+            ui.horizontal_top(|ui| {
+                close = crate::widgets::icon_button(ui, crate::widgets::Icon::Close, "Dismiss", "")
+                    .clicked();
+                ui.vertical(|ui| {
+                    if let QueryError::Parse(p) = e
+                        && let Some(bad) = t.query.text.get(p.at..p.at + p.len)
+                        && !bad.trim().is_empty()
+                    {
+                        ui.label(RichText::new(format!("Not understood: {bad}")).strong());
+                    }
+                    let color = ui.visuals().error_fg_color;
+                    ui.add(egui::Label::new(RichText::new(msg).color(color)).wrap());
+                });
+            });
+        });
+        if close {
+            t.query.error = None;
         }
-        ui.label(RichText::new(msg).color(ui.visuals().error_fg_color));
-    }
-    if had_focus && !t.query.suggest.1.is_empty() {
+    } else if had_focus && n > 0 {
         let mut pick = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Tab:").weak());
+        below(ui, id.with("suggest"), field, |ui| {
             let items = &t.query.suggest.1;
-            for s in items.iter().take(10) {
-                if ui.small_button(RichText::new(s).monospace()).clicked() {
+            for (k, s) in items.iter().take(SHOWN).enumerate() {
+                let text = RichText::new(s).monospace();
+                if ui.selectable_label(k == t.query.pick, text).clicked() {
                     pick = Some(s.clone());
                 }
             }
-            if items.len() > 10 {
-                ui.label(RichText::new(format!("+{} more", items.len() - 10)).weak());
-            }
+            let more = match items.len().saturating_sub(SHOWN) {
+                0 => String::new(),
+                m => format!("   +{m} more, keep typing"),
+            };
+            crate::widgets::hint(ui, format!("Tab: insert   Enter: apply the query{more}"));
         });
         if let Some(s) = pick {
             accept(ui, t, id, &s);
         }
     }
+}
+
+/// A box hanging under the query field.
+fn below(ui: &Ui, id: egui::Id, field: egui::Rect, add: impl FnOnce(&mut Ui)) {
+    egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(field.left_bottom() + egui::vec2(0.0, 3.0))
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(field.width().clamp(200.0, 640.0));
+                ui.spacing_mut().item_spacing.y = 1.0;
+                add(ui)
+            })
+        });
 }
 
 #[cfg(test)]

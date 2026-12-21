@@ -171,7 +171,7 @@ fn detect_mark_filter_and_explain() {
     });
     assert!(h.state().tabs[0].sigma.focus.is_none());
     // Levels: "high+" keeps the 10 high rows.
-    h.get_by_label_contains("high+ (10)").click();
+    h.get_by_label_contains("High+ (10)").click();
     h.step();
     wait(&mut h, "level filter", |a| {
         a.tabs[0].job.is_none() && a.tabs[0].view.len() == 10
@@ -234,7 +234,10 @@ fn any_csv_columns_are_fields_and_settings_reload() {
     });
     assert_eq!(h.state().sigma.ready().unwrap().0.len(), 1);
     assert!(h.state().tabs[0].sigma.stale(h.state().sigma.generation));
-    assert!(h.query_all_by_label_contains("Re-run").count() > 0);
+    assert!(
+        h.query_by_label("The rules changed since this run.")
+            .is_some()
+    );
 }
 
 #[test]
@@ -660,4 +663,61 @@ fn sigma_columns_in_search_and_sort() {
             && a.tabs[0].sigma_sort.is_none()
             && a.tabs[0].view.row_at(0) == Some(299)
     });
+}
+
+/// Events around a detected row: every row, then the detections filter,
+/// the text under a Sigma column and the sort by level come back, also
+/// after another run.
+#[test]
+fn around_a_detection_and_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let rules = rules_dir(dir.path());
+    let file = forhunt_csv(dir.path());
+    let mut h = harness_with(dir.path(), &file, settings_with(&rules));
+    wait(&mut h, "index and rules", |a| {
+        a.tabs[0].ready() && a.tabs[0].job.is_none() && a.sigma.ready().is_some()
+    });
+    h.state_mut().run_sigma();
+    let detected = |a: &App| a.tabs[0].sigma.result.is_some() && !a.tabs[0].sigma.running();
+    wait(&mut h, "detection", detected);
+    let t = &mut h.state_mut().tabs[0];
+    let res = t.sigma.result.clone().unwrap();
+    let rule = res.set.rules().iter().position(|r| r.id == "t-enc");
+    t.sigma
+        .set_focus(Some(crate::sigma::Focus::Rule(rule.unwrap() as u32)));
+    t.sigma.focus_not = true;
+    t.sigma.set_col_text(1, "logon".into());
+    t.sigma_sort = Some(true);
+    t.requery();
+    let settled = |a: &App| {
+        let t = &a.tabs[0];
+        t.job.is_none() && !t.pending && t.place.is_none()
+    };
+    wait(&mut h, "filtered", settled);
+    let state = |h: &Harness<'static, App>| {
+        let t = &h.state().tabs[0];
+        (
+            t.view.iter().collect::<Vec<u32>>(),
+            t.sigma.focus.clone(),
+            t.sigma.focus_not,
+            t.sigma.col_text.clone(),
+            t.sigma_sort,
+        )
+    };
+    let before = state(&h);
+    assert_eq!(before.0.len(), 50);
+    for rerun in [false, true] {
+        let t = &mut h.state_mut().tabs[0];
+        let m = crate::around::moment(&t.engine, true, Some(before.0[7]), None).unwrap();
+        crate::around::enter(t, m, 30);
+        wait(&mut h, "around", settled);
+        assert_eq!(h.state().tabs[0].view.len(), 300, "nothing filtered");
+        if rerun {
+            h.state_mut().run_sigma();
+            wait(&mut h, "second run", detected);
+        }
+        crate::around::back(&mut h.state_mut().tabs[0]);
+        wait(&mut h, "back", settled);
+        assert_eq!(state(&h), before);
+    }
 }

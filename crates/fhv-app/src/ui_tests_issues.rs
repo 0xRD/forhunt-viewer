@@ -264,18 +264,18 @@ fn pipe_separated_files_and_the_delimiter_in_the_status_bar() {
     assert_eq!(h.state().tabs[0].table.dialect.delim, b'|');
     assert_eq!(h.state().tabs[0].table.columns.len(), 3);
     // Changed in place from the status bar.
-    h.get_by_label("'|'").click();
+    h.get_by_label("pipe").click();
     h.run_steps(2);
-    h.get_by_label("comma ,").click();
+    h.get_by_label("Comma ,").click();
     h.run_steps(2);
     ready(&mut h);
     assert_eq!(h.state().tabs[0].table.dialect.delim, b',');
     assert_eq!(h.state().tabs[0].table.columns.len(), 3);
     assert_eq!(h.state().tabs[0].table.columns[0], "Time|User|Message");
     // And back.
-    h.get_by_label("','").click();
+    h.get_by_label("comma").click();
     h.run_steps(2);
-    h.get_by_label("pipe |").click();
+    h.get_by_label("Pipe |").click();
     h.run_steps(2);
     ready(&mut h);
     assert_eq!(h.state().tabs[0].table.dialect.delim, b'|');

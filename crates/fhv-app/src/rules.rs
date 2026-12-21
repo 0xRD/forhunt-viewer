@@ -552,10 +552,18 @@ pub struct Editor {
     set_name: String,
     counting: Option<Receiver<Vec<Option<u64>>>>,
     counts: Option<Vec<Option<u64>>>,
+    /// The view the counts are about: they go when it is replaced.
+    counted: Option<std::sync::Arc<roaring::RoaringBitmap>>,
     msg: Option<String>,
 }
 
 impl Editor {
+    /// The numbers, and a count still running, are about other rules or
+    /// another view.
+    fn forget_counts(&mut self) {
+        (self.counts, self.counting, self.counted) = (None, None, None);
+    }
+
     pub fn with_draft(when: String) -> Editor {
         Editor {
             draft: Rule {
@@ -609,10 +617,10 @@ fn style_ui(
             ui.selectable_value(&mut r.scope, Scope::Row, "whole row");
             ui.selectable_value(&mut r.scope, Scope::Cell, "matching cells");
         });
-    ui.checkbox(&mut r.fill, "fill")
+    ui.checkbox(&mut r.fill, "Fill")
         .on_hover_text("background color (text in the matching color)");
-    ui.checkbox(&mut r.text, "text");
-    ui.checkbox(&mut r.bold, "bold");
+    ui.checkbox(&mut r.text, "Text");
+    ui.checkbox(&mut r.bold, "Bold");
     *r != before
 }
 
@@ -664,7 +672,7 @@ fn sets_ui(ui: &mut Ui, ed: &mut Editor, s: &mut crate::settings::Settings) -> b
                         s.coloring_rules = s.rule_sets[&n].clone();
                         s.rule_set = Some(n.clone());
                         ed.set_name = n;
-                        ed.counts = None;
+                        ed.forget_counts();
                         changed = true;
                     }
                 }
@@ -676,7 +684,7 @@ fn sets_ui(ui: &mut Ui, ed: &mut Editor, s: &mut crate::settings::Settings) -> b
                 .clicked()
         {
             s.rule_sets.insert(n.clone(), s.coloring_rules.clone());
-            ed.msg = Some(format!("saved set {n}"));
+            ed.msg = Some(format!("Saved set {n}"));
             changed = true;
         }
         let te = ui.add(
@@ -696,7 +704,7 @@ fn sets_ui(ui: &mut Ui, ed: &mut Editor, s: &mut crate::settings::Settings) -> b
         {
             s.rule_sets.insert(name.clone(), s.coloring_rules.clone());
             s.rule_set = Some(name.clone());
-            ed.msg = Some(format!("saved set {name}"));
+            ed.msg = Some(format!("Saved set {name}"));
             changed = true;
         }
         if let Some(n) = &active {
@@ -729,6 +737,9 @@ fn sets_ui(ui: &mut Ui, ed: &mut Editor, s: &mut crate::settings::Settings) -> b
     changed
 }
 
+/// Width of the dialog, where the window has it.
+const WIDTH: f32 = 940.0;
+
 /// Shows the editor; true when the settings (rules or sets) changed.
 pub fn window(
     ctx: &egui::Context,
@@ -745,6 +756,11 @@ pub fn window(
     {
         ed.set_name = n.clone();
     }
+    if let Some(of) = &ed.counted
+        && !tab.is_some_and(|t| std::sync::Arc::ptr_eq(of, &t.view.rows))
+    {
+        ed.forget_counts();
+    }
     if let Some(rx) = &ed.counting
         && let Ok(v) = rx.try_recv()
     {
@@ -753,11 +769,7 @@ pub fn window(
     }
     let th = crate::theme::current(ctx);
     let mut changed = false;
-    let mut keep = true;
-    egui::Window::new("Coloring rules")
-        .open(&mut keep)
-        .default_width(760.0)
-        .show(ctx, |ui| {
+    let keep = crate::widgets::Dialog::new("Coloring rules", WIDTH).show(ctx, |ui| {
             ui.label(
                 RichText::new(
                     "Conditions use the query syntax (Info contains Critical, EventId in (4624, 4625), \
@@ -767,7 +779,7 @@ pub fn window(
             );
             ui.label(
                 RichText::new(format!(
-                    "Saved: changes are saved as you make them, in {}",
+                    "Changes are saved as you make them, in {}",
                     crate::settings::Settings::path().display()
                 ))
                 .small()
@@ -779,41 +791,65 @@ pub fn window(
             ui.separator();
             let errors: Vec<Option<String>> = tab.map(|t| t.colors.errors().to_vec()).unwrap_or_default();
             let mut action: Option<(usize, i32)> = None;
-            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            // Start and width of the condition fields: what is left by the
+            // controls before and after them, a count in the millions included.
+            let mut lead = 103.0;
+            let field = (WIDTH.min(ctx.content_rect().width() - 56.0) - 640.0).max(140.0);
+            let room = ctx.content_rect().height() - 390.0;
+            egui::ScrollArea::vertical().max_height(room.clamp(80.0, 420.0)).show(ui, |ui| {
                 if rules.is_empty() {
-                    ui.label(RichText::new("No rules yet.").italics());
+                    ui.label(RichText::new("No rules yet: add one below, or right-click a cell > Color rows like this…").weak());
                 }
                 for (i, r) in rules.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         changed |= ui.checkbox(&mut r.enabled, "").on_hover_text("enabled").changed();
-                        ui.label(format!("{}.", i + 1));
-                        if ui.small_button("↑").on_hover_text("move up").clicked() {
-                            action = Some((i, -1));
-                        }
-                        if ui.small_button("↓").on_hover_text("move down").clicked() {
-                            action = Some((i, 1));
-                        }
+                        // As wide for 1 as for 100: the fields line up.
+                        let size = eframe::egui::vec2(24.0, ui.spacing().interact_size.y);
+                        let right = egui::Layout::right_to_left(egui::Align::Center);
+                        ui.allocate_ui_with_layout(size, right, |ui| {
+                            ui.set_min_width(size.x);
+                            ui.label(RichText::new(format!("{}", i + 1)).weak());
+                        });
+                        ui.scope(|ui| {
+                            use crate::widgets::{Icon, icon_button};
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            if icon_button(ui, Icon::Up, "Move up", "").clicked() {
+                                action = Some((i, -1));
+                            }
+                            if icon_button(ui, Icon::Down, "Move down", "").clicked() {
+                                action = Some((i, 1));
+                            }
+                        });
+                        lead = ui.cursor().min.x - ui.min_rect().min.x;
                         let te = ui.add(
                             egui::TextEdit::singleline(&mut r.when)
-                                .desired_width(300.0)
+                                .desired_width(field)
                                 .hint_text("condition"),
                         );
                         let label = format!("rule {} condition", i + 1);
                         ui.ctx().accesskit_node_builder(te.id, |n| n.set_label(label));
                         changed |= te.changed();
                         changed |= style_ui(ui, r, &th, i);
-                        if let Some(Some(n)) = ed.counts.as_ref().and_then(|c| c.get(i)) {
-                            ui.label(format!("{} rows", crate::app::fmt_n(*n)));
-                        }
-                        if ui.small_button("Delete").clicked() {
+                        let (icon, name) = (crate::widgets::Icon::Close, "Delete rule");
+                        if crate::widgets::icon_button(ui, icon, name, "delete this rule").clicked() {
                             action = Some((i, 0));
+                        }
+                        if let Some(Some(n)) = ed.counts.as_ref().and_then(|c| c.get(i)) {
+                            ui.label(crate::app::plural(*n, "row"));
                         }
                     });
                     if let Some(Some(e)) = errors.get(i) {
-                        ui.colored_label(th.error.0, format!("    not applied to this file: {e}"));
+                        ui.horizontal(|ui| {
+                            ui.add_space(lead);
+                            ui.colored_label(th.error.0, format!("Not applied to this file: {e}"));
+                        });
                     }
                 }
             });
+            if changed {
+                // Typed in a condition, or switched off.
+                ed.forget_counts();
+            }
             if let Some((i, d)) = action {
                 match d {
                     0 => {
@@ -823,7 +859,7 @@ pub fn window(
                     1 if i + 1 < rules.len() => rules.swap(i, i + 1),
                     _ => {}
                 }
-                ed.counts = None;
+                ed.forget_counts();
                 changed = true;
             }
             ui.separator();
@@ -831,7 +867,7 @@ pub fn window(
             ui.horizontal(|ui| {
                 let te = ui.add(
                     egui::TextEdit::singleline(&mut ed.draft.when)
-                        .desired_width(300.0)
+                        .desired_width(lead + field)
                         .hint_text("e.g. Info contains Critical"),
                 );
                 ui.ctx()
@@ -846,7 +882,7 @@ pub fn window(
                     .clicked()
                 {
                     rules.push(std::mem::take(&mut ed.draft));
-                    ed.counts = None;
+                    ed.forget_counts();
                     changed = true;
                 }
                 if let Some(e) = err.filter(|_| !ed.draft.when.trim().is_empty()) {
@@ -860,7 +896,7 @@ pub fn window(
                 {
                     match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| import_json(&b)) {
                         Ok(v) => {
-                            ed.msg = Some(format!("imported {} rules", v.len()));
+                            ed.msg = Some(format!("Imported {}", crate::app::plural(v.len() as u64, "rule")));
                             rules.extend(v);
                             changed = true;
                         }
@@ -877,12 +913,15 @@ pub fn window(
                         Ok(v) => {
                             let stem = p.file_stem().map(|x| x.to_string_lossy().into_owned());
                             let name = free_set_name(&s.rule_sets, stem.as_deref().unwrap_or(""));
-                            ed.msg = Some(format!("imported {} rules as set {name}", v.len()));
+                            ed.msg = Some(format!(
+                                "Imported {} as set {name}",
+                                crate::app::plural(v.len() as u64, "rule")
+                            ));
                             *rules = v.clone();
                             s.rule_sets.insert(name.clone(), v);
                             s.rule_set = Some(name.clone());
                             ed.set_name = name;
-                            ed.counts = None;
+                            ed.forget_counts();
                             changed = true;
                         }
                         Err(e) => ed.msg = Some(format!("{}: {e}", p.display())),
@@ -899,7 +938,7 @@ pub fn window(
                         Some(refused) => refused,
                         None => {
                             match crate::settings::write_atomic(&p, export_json(rules).as_bytes()) {
-                                Ok(()) => format!("exported to {}", p.display()),
+                                Ok(()) => format!("Exported to {}", p.display()),
                                 Err(e) => format!("{}: {e}", p.display()),
                             }
                         }
@@ -907,7 +946,7 @@ pub fn window(
                 }
                 if let Some(t) = tab
                     && ui
-                        .add_enabled(ed.counting.is_none() && t.ready(), egui::Button::new("Count rows"))
+                        .add_enabled(ed.counting.is_none() && t.ready() && t.job.is_none(), egui::Button::new("Count rows"))
                         .on_hover_text("rows of the current view matching each condition (background scan)")
                         .clicked()
                 {
@@ -919,6 +958,7 @@ pub fn window(
                     let view = t.view.rows.clone();
                     let (tx, rx) = std::sync::mpsc::channel();
                     ed.counting = Some(rx);
+                    ed.counted = Some(view.clone());
                     let _ = std::thread::Builder::new()
                         .name("fhv-rule-count".into())
                         .spawn(move || {
@@ -937,7 +977,7 @@ pub fn window(
                         });
                 }
                 if ed.counting.is_some() {
-                    ui.spinner();
+                    crate::appearance::spinner(ui);
                 }
                 if let Some(m) = &ed.msg {
                     ui.label(m);

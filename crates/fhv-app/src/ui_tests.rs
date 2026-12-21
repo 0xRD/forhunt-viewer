@@ -60,13 +60,13 @@ fn open_filter_sort_tag_export_session() {
     let file = sample(dir.path());
     let mut h = harness(dir.path(), &file);
     wait(&mut h, idle);
-    h.get_by_label_contains("showing 1,000 of 1,000 rows");
+    h.get_by_label_contains("1,000 rows");
 
     // Quick filter from the filter row state: User contains "jd".
     h.state_mut().tabs[0].filters[2].quick = "jd".into();
     h.state_mut().tabs[0].requery();
     wait(&mut h, |a| idle(a) && a.tabs[0].view.len() == 250);
-    h.get_by_label_contains("showing 250 of 1,000 rows");
+    h.get_by_label_contains("250 of 1,000 rows");
 
     // A condition on a dictionary column, then clear filters with the button.
     h.state_mut().tabs[0].filters[1]
@@ -89,7 +89,7 @@ fn open_filter_sort_tag_export_session() {
     h.state_mut().tabs[0].toggle_tag(5);
     h.state_mut().tabs[0].toggle_tag(7);
     h.step();
-    h.get_by_label_contains("tagged (2)").click();
+    h.get_by_label_contains("Tagged (2)").click();
     h.step();
     wait(&mut h, |a| idle(a) && a.tabs[0].view.len() == 2);
 
@@ -138,7 +138,8 @@ fn windows_and_panes_render() {
     h.state_mut().columns_dlg = true;
     h.state_mut().help = true;
     h.run_steps(3);
-    h.get_by_label("Row 4");
+    // In the detail pane and in the status bar.
+    assert_eq!(h.query_all_by_label("Row 4").count(), 2);
     h.get_by_label_contains("Values (3,");
     h.get_by_label("Keyboard shortcuts");
     h.get_by_label("Show all");
@@ -209,7 +210,7 @@ fn only_matches_default_and_remembered_choice() {
     h.state_mut().tabs[0].search = "msg 99".into();
     h.state_mut().tabs[0].requery();
     wait(&mut h, |a| idle(a) && a.tabs[0].view.len() == 11);
-    h.get_by_label("only matches").click();
+    h.get_by_label("Only matches").click();
     h.step();
     assert!(!h.state().settings.search_only_matches);
     wait(&mut h, |a| idle(a) && a.tabs[0].view.len() == 1000);
@@ -335,7 +336,7 @@ fn value_list_selects_exact_values() {
     // Only "admin" ticked.
     h.state_mut().open_filter_editor(1);
     h.run_steps(3);
-    h.get_by_label("none").click();
+    h.get_by_label("None").click();
     h.step();
     h.get_by_label("admin   (250)").click();
     h.step();
@@ -564,7 +565,7 @@ fn export_refuses_a_view_that_is_not_the_current_filter() {
             && a.tabs[0]
                 .status
                 .as_deref()
-                .is_some_and(|s| s.starts_with("error"))
+                .is_some_and(|s| s.starts_with("Error"))
     });
     h.state_mut().tabs[0].start_export(out.clone(), false, cols, fhv_engine::export::Format::Csv);
     h.step();
@@ -830,7 +831,7 @@ fn time_filters_follow_the_display_zone() {
     h.state_mut().tabs[0].search = "2025".into();
     h.run_steps(2);
     h.get_by_label_contains("contains \"2025-10-26 01\" [UTC file values]");
-    h.get_by_label("time columns: UTC file values");
+    h.get_by_label("Search uses UTC times");
 }
 
 /// A file without numbers or dates: taking the first row as the header is
@@ -845,7 +846,7 @@ fn reopen_with_header_and_delimiter_options() {
     wait(&mut h, idle);
     assert!(h.state().tabs[0].table.header_guessed);
     assert_eq!(h.state().tabs[0].table.row_count(), 2);
-    h.get_by_label("first row taken as header (a guess)");
+    h.get_by_label("First row taken as header (a guess)");
     h.state_mut().reopen_with(0, false, b',');
     wait(&mut h, idle);
     let t = &h.state().tabs[0];
@@ -853,7 +854,7 @@ fn reopen_with_header_and_delimiter_options() {
     assert_eq!(t.table.row_fields(0).unwrap(), ["alice", "pc1"]);
     assert!(!t.table.header_guessed);
     assert!(
-        h.query_by_label("first row taken as header (a guess)")
+        h.query_by_label("First row taken as header (a guess)")
             .is_none()
     );
     // Delimiter: read the same file with ';' (one column per row).
@@ -1063,7 +1064,7 @@ fn chip_click_inverts_and_x_removes() {
     settle(&mut h, 750);
 
     // The x removes.
-    h.get_all_by_label("×").last().unwrap().click();
+    h.get_all_by_label("Remove filter").last().unwrap().click();
     h.run_steps(2);
     assert!(!h.state().tabs[0].filters[2].is_active());
     settle(&mut h, 1000);
@@ -1188,7 +1189,7 @@ fn query_bar_equals_condition_editor_filters() {
         "EventId in (4624, 4688) AND (User = jdoe OR User = system) AND Message not contains \"msg 1\""
     );
     let x = h
-        .get_all_by_label("×")
+        .get_all_by_label("Remove filter")
         .last()
         .expect("x of the Message chip");
     x.click();
@@ -1215,7 +1216,7 @@ fn query_bar_errors_never_apply() {
         "at character 16: expected a column name, NOT or (, found the end of the query. \
          The filters are unchanged.",
     );
-    h.get_by_label_contains("               ^");
+    // The message floats: the filters in force stay as they were.
     assert!(h.state().tabs[0].filters.iter().all(|f| !f.is_active()));
     assert_eq!(h.state().tabs[0].view.len(), 1000);
     let t = &mut h.state_mut().tabs[0];
@@ -1269,7 +1270,7 @@ fn query_bar_residual_chip_zone_and_session() {
         t.query.residual_text,
         "Time < \"2024-03-11 11:05\" OR EventId = 4688"
     );
-    h.get_by_label_contains("query: Time < \"2024-03-11 11:05\" OR EventId = 4688");
+    h.get_by_label_contains("Query: Time < \"2024-03-11 11:05\" OR EventId = 4688");
     // Session round trip.
     let s = crate::session::capture(&h.state().tabs[0]);
     let json = serde_json::to_string(&s).unwrap();
@@ -1284,7 +1285,7 @@ fn query_bar_residual_chip_zone_and_session() {
     wait(&mut h, |a| idle(a) && a.tabs[0].view.len() < 1000);
     assert_eq!(h.state().tabs[0].view.iter().collect::<Vec<_>>(), oracle);
     // Clicking the query chip inverts it; its x removes the residual only.
-    h.get_by_label_contains("query: ").click();
+    h.get_by_label_contains("Query: ").click();
     h.run_steps(2);
     assert_eq!(
         h.state().tabs[0].query.text,
@@ -1293,7 +1294,7 @@ fn query_bar_residual_chip_zone_and_session() {
     wait(&mut h, |a| {
         idle(a) && a.tabs[0].view.len() == 250 - oracle.len() as u64
     });
-    h.get_all_by_label("×").last().unwrap().click();
+    h.get_all_by_label("Remove filter").last().unwrap().click();
     h.run_steps(2);
     wait(&mut h, |a| idle(a) && a.tabs[0].view.len() == 250);
     assert_eq!(h.state().tabs[0].query.text, "User = SYSTEM cs");
@@ -1366,7 +1367,7 @@ fn date_formats_detected_shown_and_set_by_hand() {
         d.pattern = "%Hh%Mm%S le %d|%m|%Y".into();
     }
     h.run_steps(2);
-    h.get_by_label("Preview of the first 20 values: 0 not dates");
+    h.get_by_label("Preview of the first 20 values: all read as dates");
     h.get_by_label("Apply format").click();
     h.run_steps(2);
     assert!(h.state().datefmt.is_none());

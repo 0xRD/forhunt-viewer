@@ -33,7 +33,8 @@ version.
     day, minute or second written, so `between 2024-03-01 and 2024-03-01`
     is that day).
   - Match all / any.
-  - Excel-style value list with counts and search. It, and the cell menu's
+  - Excel-style value list with counts in the view and search, the most
+    common, the rarest or the names first. It, and the cell menu's
     "= / ≠ this value", select exact values (case and spaces count).
   - Filter chips: click a chip to invert it (`Channel = Security` becomes
     `Channel ≠ Security`; operators without an opposite are wrapped in
@@ -43,8 +44,8 @@ version.
   `Channel = Security AND (EventID in (4624, 4625) OR Message contains failed)`,
   then Enter. The chips show what it became, and editing chips rewrites
   the text. Errors point at the character and say what was expected;
-  nothing is applied until the whole query is valid. Tab completes column
-  names and operators. Recent queries are under *History*. See
+  nothing is applied until the whole query is valid. Column names and
+  operators are suggested under the field: the arrows choose, Tab inserts. Recent queries are under *History*. See
   [Query language](#query-language).
 - **Global search** in every column, with match highlighting and next /
   previous (F3). *Only matches* (on by default; your last choice is
@@ -68,9 +69,10 @@ version.
   widest value of the column (its value index when it has one, else every row of files up
   to 2 M rows, else the visible rows and 256 spread ones), up to the 400 characters a cell
   shows. Dragging an edge past the right of the grid scrolls and keeps widening the column;
-  a horizontal scrollbar shows when the columns are wider than the window. *Freeze N cols* (toolbar, or
-  right-click a header > *Freeze up to here*) pins the first N columns at
-  the left while you scroll sideways.
+  a horizontal scrollbar shows when the columns are wider than the window. *Freeze up to
+  here* (right-click a header) pins the columns up to it at the left while
+  you scroll sideways; *Unfreeze columns* (same menu, or View) lets them go.
+  View > *Columns…* finds, shows, hides and reorders them in one list.
 - **Selection.** Like a spreadsheet: click a cell, drag a rectangle (the
   grid scrolls near its edges), Shift+click or Shift+arrows to extend,
   Ctrl+click / Ctrl+drag to add or remove cells and ranges, Ctrl+A for all.
@@ -104,9 +106,10 @@ version.
   The field of the active cell is highlighted and scrolled into view, and
   follows the arrow keys; click a field name to select that cell in the
   grid (a hidden column's field is highlighted all the same).
-  Copy cell / row / column. Close it with its ×, Ctrl+D (View > Detail
-  pane) or Esc over it; the ◀ button at the right edge, Ctrl+D or View
-  reopen it at the same width.
+  Right-click a field to filter to its value, exclude it or copy it.
+  *Hide empty fields* leaves out the row's blank ones (how many is shown).
+  Close the pane with its ×, Ctrl+D (or View) or Esc over it; the arrow at
+  the right edge, Ctrl+D or View reopen it at the same width.
 - **Cut cells.** A value wider than its column ends with a muted **…**:
   hover the cell for the whole value, click the … to open the detail pane.
 - **Coloring rules** (View > *Coloring rules…*, or right-click a cell >
@@ -118,7 +121,7 @@ version.
   optionally bold, for the whole row or only the matching cells. Rules can
   be disabled, reordered and deleted; the first rule covering a cell gives
   its style. *Count rows* shows how many rows of the view match each
-  condition. Rules are saved in the settings as you edit them (the dialog
+  condition; the numbers go away when the filters or the rules change. Rules are saved in the settings as you edit them (the dialog
   shows where) and in sessions. **Rule sets**: *Save as set* keeps the
   rules under a name ("Logon events", "Persistence"...), then load, save,
   rename or delete sets in the dialog, or switch from View > *Rule set*.
@@ -127,7 +130,7 @@ version.
   evaluated, so scrolling costs the same with or without rules. The
   selected row keeps its selection color.
 - **Duplicate / unique values**: right-click a header > *Highlight duplicates
-  / unique*: Off, duplicates (2+ times), unique values (once) or both, counted
+  or unique values*: *Off*, *Duplicates* (2+ times), *Unique values* (once) or *Both*, counted
   over the filtered view (default) or the whole file; several columns at
   once. Blank cells are ignored, case follows the query bar's Aa setting.
   Cells get the theme's duplicate / unique color and a small bar at their
@@ -237,7 +240,62 @@ version.
   > security team's approval. The viewer only reads rules: it never runs
   > anything they contain.
 
-- **Tags and notes** on rows; "tagged only" filter.
+- **What else happened at that moment?** Right-click a row > *Show events
+  around this time* > *± 1*, *± 5* or *± 30 minutes* (Ctrl+E: ± 5). The time
+  is the clicked cell's if its column holds times, else the row's main time
+  column; the menu names the one used. Your filters, query, sort and grouping
+  are set aside, and every event in the window is shown in time order with
+  your row selected in the middle. Both ends are included, to 100 ns; the
+  search text stays highlighted.
+  - The marker above the grid changes the width, keeps only the row's
+    computer, and goes back to the row when you click its time. It says how
+    many rows have no readable time: they cannot be placed in the window.
+  - Filters you add there combine with the window, and *Clear filters*
+    removes only those. Use the command again on another row to move the
+    window. *Back to previous view* (Ctrl+Shift+E) always returns to the view
+    you started from, exactly as it was.
+- **IOCs of the file** (Detection > *List IOCs*): every IP address, domain,
+  URL, hash (MD5, SHA1, SHA256) and e-mail address of the file, in a tab next
+  to it, with the number of events and the first and last time seen. 2 GB take
+  about 1.3 s on an M4 Pro.
+  - Defanged values (`1.1.1[.]1`, `hxxp://`) are counted with the normal
+    ones. Internal addresses and names (private ranges, `.local`, the domains
+    of the file's own computers) are hidden until you untick *Hide internal*.
+  - In its search field several words mean any of them: paste a list of IOCs
+    to see which are present.
+  - **From an IOC to its events**: double-click it or press Enter. The grid
+    shows as many rows as the list says, under an `IOC:` chip you can invert or
+    remove. The other filters are cleared; your column filters and query stay
+    in the query history. Right-click to tag its events, or copy it, defanged
+    or as CSV.
+  - **From an event to its IOCs**: right-click a cell or a field of the detail
+    pane > *Look up in IOCs*.
+  - While the IOCs tab is in front, menu entries about the file are greyed: go
+    back to its tab to use them. *Close tab* closes the IOCs tab, not the file.
+  - The list stops at 500,000 distinct IOCs, and says so.
+- **Check IOCs at AbuseIPDB and VirusTotal**, with your own API key (Settings >
+  *Lookups*). One click checks every line listed and not checked yet: filter
+  first to check fewer. AbuseIPDB takes IP addresses, VirusTotal everything but
+  e-mail addresses.
+  - **What leaves the machine**: only the values you check, over HTTPS, and
+    only after a click. Internal addresses and names, e-mail addresses and URLs
+    holding a user name or an `@` are never sent. Reports are read; no file or
+    URL is submitted.
+  - **It is not private.** Both services learn what you ask about, which can
+    reveal an investigation, and VirusTotal says it adds queried values to its
+    dataset. The app says so before the first check at each service.
+  - The key is kept in the system's credential store (macOS Keychain, Windows
+    Credential Manager, the Linux Secret Service), never in the settings, a
+    session or a log. Without such a store it stays in memory until the app
+    closes, and Settings says so.
+  - Free keys are limited (AbuseIPDB: 1,000 checks a day; VirusTotal: 4 a
+    minute, 500 a day), and both services forbid commercial use of them: paid
+    work needs a paid plan ([AbuseIPDB](https://www.abuseipdb.com/legal),
+    [VirusTotal](https://docs.virustotal.com/reference/public-vs-premium-api)).
+  - *Not found* does not mean clean.
+- **Tags and notes** on rows (Ctrl+T, *Note…*); *Tagged* in the toolbar shows only them. They
+  are kept by saving a session: closing a tab, reopening it with other
+  options or quitting asks first when some are not saved.
 - **Bad rows** (wrong field count, broken quotes) are counted and can be
   shown. A malformed file never crashes the viewer.
 - **Export** of the current view, the tagged rows or the selection to CSV
@@ -273,7 +331,8 @@ version.
   is 23 or 25 hours across a DST change); `Z` or `+02:00` is taken as
   written. Text matching on time columns (filter row, contains, global
   search) matches the file's values (UTC for forensic tools): the filter
-  chip and the search box say so in orange when the zone is not UTC.
+  chip and the search box say so in orange when the zone is not UTC. Time
+  columns adapt their width to the zone, unless you set it by hand.
 - **Themes.** View > Theme: Dark, Dark soft, Dark high contrast, Light,
   Light high contrast, Dracula, Solarized dark / light, Nord, Gruvbox dark,
   or System (follows the OS light / dark setting). Hovering an entry previews
@@ -304,6 +363,8 @@ version.
 - Line endings: LF and CRLF. Files with old Mac line endings (CR only) are
   read as one long row.
 - Up to 4 294 967 295 rows per file.
+- IOCs: names under rare domain endings can be missed, and so can Unicode
+  domains. The list and the results of the checks are not saved.
 
 ### Forensically sound
 
@@ -321,7 +382,7 @@ version.
   directory (UTF-16: up to the original size; Windows-1252 with many
   accented letters: up to twice).
 - The cache stays under 20 GiB (oldest files are removed first), and
-  *View > Clear index cache* empties it.
+  Settings > *Copy, groups, cache* shows its size and empties it.
 - A cached index is reused when the path, size, modification time and a
   sample of the content (first, middle and last 64 KiB) match. A file
   changed elsewhere in its middle, with size and mtime preserved, would
@@ -392,7 +453,7 @@ Command line: `forhunt-viewer [PATH...]` (CSV/TSV files, `.evtx`, `$MFT`,
 
 The query bar above the chips holds the column filters as text. Applying a
 query (Enter or *Apply*) replaces the column filters (the search box,
-*tagged only*, *bad rows* and the sort are not touched): each top-level
+*Tagged*, *Bad rows* and the sort are not touched): each top-level
 `AND` term that one column's filter can hold (a condition, an `OR` of
 conditions on one column, an exact `in` list) becomes that column's chip;
 the rest (an `OR` across columns, `NOT` of a group...) becomes one
@@ -457,11 +518,15 @@ TargetUserName is not blank AND NOT (IpAddress = "-" OR IpAddress = "::1")
 |---|---|
 | Ctrl+O | open files |
 | Ctrl+W | close tab |
+| Ctrl+Tab / Ctrl+Shift+Tab | next / previous tab (Ctrl on macOS too) |
+| Ctrl+, | settings |
 | Ctrl+F | global search (matches also stand out in the detail pane) |
 | Ctrl+L | query bar (Enter applies, Tab completes, Esc reverts) |
 | Ctrl+D | show / hide the detail pane (or its × button) |
+| Ctrl+T | tag / untag the selected rows |
 | Ctrl+Shift+D | run Sigma detection (no rules yet: opens Settings > Detection rules) |
 | F3 / Shift+F3 | next / previous match |
+| Ctrl+E / Ctrl+Shift+E | events around the selected row's time / back to the previous view |
 | Ctrl+G | go to row (`#` column, or the file's own row-number column) |
 | Arrows, PgUp/PgDn, Ctrl+Home/End | move the selection |
 | click / drag, Shift+click, Ctrl+click | select a cell / a range, extend it, add or remove cells and ranges |
@@ -475,10 +540,10 @@ TargetUserName is not blank AND NOT (IpAddress = "-" OR IpAddress = "::1")
 | Left / Right on a group header, click its arrow, double-click it | close / open the group |
 | right click | header and cell menus |
 | middle-button drag in the grid | pan left / right and up / down |
-| Esc | cancel the running operation |
+| Esc | close the dialog or menu in front, else cancel the running operation |
 | Ctrl+= / Ctrl+- / Ctrl+0, Ctrl+wheel | grid font larger / smaller / default size |
 
-On macOS, Ctrl is Cmd.
+On macOS, Ctrl is Cmd (menus and tips show the right key).
 
 ## Performance
 

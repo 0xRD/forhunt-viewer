@@ -454,6 +454,7 @@ pub fn apply(ctx: &Context, t: &Theme) {
         egui::Theme::Light
     });
     ctx.set_visuals(t.visuals());
+    ctx.all_styles_mut(crate::widgets::style);
     let t = Arc::new(t.clone());
     ctx.data_mut(|d| d.insert_temp(key(), t));
 }

@@ -173,23 +173,27 @@ pub struct Tab {
     pub tagged_only: bool,
     pub bad_only: bool,
     pub tags: BTreeMap<u32, String>,
+    /// Changed since the last session save or load.
+    pub tags_unsaved: bool,
     pub sort: Vec<SortKey>,
     /// Sort by Sigma level (true: most severe first), alone (#44).
     pub sigma_sort: Option<bool>,
     /// The Sigma sort of the view shown, with the results it used.
-    sigma_sorted: Option<(bool, usize)>,
+    pub(crate) sigma_sorted: Option<(bool, usize)>,
     pub view: View,
     view_gen: u64,
     pub job: Option<Job>,
-    pending: bool,
+    pub(crate) pending: bool,
     /// Last edit of a filter / the search text (queries wait for a pause).
-    changed_at: Instant,
+    pub(crate) changed_at: Instant,
     search_seen: String,
     pub last_ms: Option<f64>,
     pub status: Option<String>,
     /// File columns in display order (hidden ones are absent).
     pub order: Vec<usize>,
     pub widths: HashMap<usize, f32>,
+    /// Widths time columns got from their first value (None: not yet).
+    times_fitted: Option<HashMap<usize, f32>>,
     /// Hidden column -> the visible column it followed (D-070).
     pub hidden_after: HashMap<usize, Option<usize>>,
     /// Columns taken out of `order` because they are group levels and
@@ -201,7 +205,7 @@ pub struct Tab {
     rows_key: Option<(u64, Range<u64>)>,
     /// Display zone: time-column range operands are read in it (D-038).
     tz: tz::Display,
-    last_query: Option<Query>,
+    pub(crate) last_query: Option<Query>,
     /// Text the app should put on the clipboard (from a background job).
     pub clipboard: Option<crate::copyfmt::Clip>,
     bad: Option<Arc<RoaringBitmap>>,
@@ -229,6 +233,8 @@ pub struct Tab {
     pub dupes: crate::dupes::Dupes,
     /// Sigma detections: results, run, filter (D-101).
     pub sigma: crate::sigma::TabSigma,
+    /// The IOCs of the file: list, its tab, filter.
+    pub iocs: crate::iocs::TabIocs,
     /// Grouping: levels, tree and grid lines (D-075).
     pub groups: crate::groups::GroupState,
     /// Grouped grid: index in `rows` of each prepared line (None for a
@@ -241,7 +247,16 @@ pub struct Tab {
         (crate::selection::CellSel, crate::selection::RowSet, bool),
         Option<(u64, f64)>,
     )>,
+    /// The view is every event around a row's time.
+    pub around: Option<crate::around::Around>,
+    /// The one a loaded session had, until the file is indexed.
+    pub around_wanted: Option<Box<crate::around::Wanted>>,
+    /// What to select and scroll to when the rows asked for are shown.
+    pub(crate) place: Option<crate::around::Place>,
 }
+
+/// Width a time column opens with, until its first value is read.
+const TIME_WIDTH: f32 = 216.0;
 
 fn initial_width(name: &str) -> f32 {
     match name.to_ascii_lowercase().as_str() {
@@ -251,7 +266,7 @@ fn initial_width(name: &str) -> f32 {
             || n.contains("created")
             || n.contains("modified") =>
         {
-            200.0
+            TIME_WIDTH
         }
         n if n.contains("id") && n.len() <= 9 => 80.0,
         _ => 150.0,
@@ -315,6 +330,7 @@ impl Tab {
             tagged_only: false,
             bad_only: false,
             tags: BTreeMap::new(),
+            tags_unsaved: false,
             sort: Vec::new(),
             sigma_sort: None,
             sigma_sorted: None,
@@ -328,6 +344,7 @@ impl Tab {
             status: None,
             order: (0..ncols).collect(),
             widths,
+            times_fitted: None,
             hidden_after: HashMap::new(),
             group_hidden: HashMap::new(),
             grid: GridState::default(),
@@ -349,6 +366,7 @@ impl Tab {
             colors: Default::default(),
             dupes: Default::default(),
             sigma: Default::default(),
+            iocs: Default::default(),
             groups: Default::default(),
             slots: Vec::new(),
             slots_first: 0,
@@ -358,6 +376,9 @@ impl Tab {
             hits_in_view: None,
             excluded: HashMap::new(),
             num_cache: Default::default(),
+            around: None,
+            around_wanted: None,
+            place: None,
         })
     }
 
@@ -444,6 +465,7 @@ impl Tab {
         // Same query, different meaning: run it again.
         self.last_query = None;
         self.requery();
+        crate::around::kind_changed(self, c);
     }
 
     /// Analyst-set kinds by column name, as spec strings (sessions and the
@@ -479,6 +501,9 @@ impl Tab {
     fn range_columns(&self) -> Vec<usize> {
         (0..self.filters.len())
             .filter(|&c| {
+                if self.around.as_ref().is_some_and(|a| a.col == c) {
+                    return true;
+                }
                 !matches!(self.kind(c), Kind::Text)
                     && self.filters[c].conds.iter().any(|o| {
                         let o = match o {
@@ -501,6 +526,9 @@ impl Tab {
     /// The filter expression of the current UI state (None = all rows).
     pub fn expr(&self) -> Option<Expr> {
         let mut all = self.column_terms(true);
+        if let Some(a) = &self.around {
+            all.push(a.expr());
+        }
         if let Some(q) = &self.query.residual {
             all.push(crate::querybar::to_utc(self, q.clone()));
         }
@@ -529,6 +557,7 @@ impl Tab {
                 Expr::Rows(rows)
             });
         }
+        all.extend(self.iocs.filter());
         if self.bad_only {
             // Not cached yet (e.g. "bad rows only" restored by a session
             // before the toolbar asked): compute it, never drop the term.
@@ -681,10 +710,10 @@ impl Tab {
         pick: impl FnOnce(&View) -> Vec<u32> + Send + 'static,
     ) {
         if self.job.is_some() || !self.ready() {
-            self.status = Some("busy: wait for the current operation".into());
+            self.status = Some("Busy: wait for the current operation".into());
             return;
         }
-        if !self.view_is_current("not exported") {
+        if !self.view_is_current("Not exported") {
             return;
         }
         let t = self.table.clone();
@@ -729,10 +758,10 @@ impl Tab {
     /// one per line, in the background.
     pub fn start_copy_column(&mut self, c: usize) {
         if self.job.is_some() || !self.ready() {
-            self.status = Some("busy: wait for the current operation".into());
+            self.status = Some("Busy: wait for the current operation".into());
             return;
         }
-        if !self.view_is_current("not copied") {
+        if !self.view_is_current("Not copied") {
             return;
         }
         const MAX: usize = 1_000_000;
@@ -784,9 +813,11 @@ impl Tab {
             self.tz = tz::Display::new(tz_name);
             self.rows_key = None;
             self.colors.invalidate();
+            self.fit_times(true);
             // Time filters are read in the display zone.
             self.requery();
         }
+        self.fit_times(false);
         if let Some(rx) = &self.loader {
             match rx.try_recv() {
                 Ok(r) => {
@@ -795,6 +826,7 @@ impl Tab {
                         Ok(()) => {
                             self.pending = true;
                             // Column kinds are known now.
+                            self.fit_times(true);
                             self.colors.invalidate();
                             self.rows_key = None;
                             let n = self.table.row_count();
@@ -873,6 +905,7 @@ impl Tab {
                             } else {
                                 self.grid.top = self.grid.top.min(self.line_count() as f64);
                             }
+                            crate::around::placed(self);
                         }
                         Ok(JobResult::Hits(b)) => {
                             self.search_hits = Some(Arc::new(b));
@@ -880,7 +913,8 @@ impl Tab {
                             self.status = None;
                         }
                         Ok(JobResult::Text(text, n)) => {
-                            self.status = Some(format!("copied {n} values"));
+                            self.status =
+                                Some(format!("Copied {}", crate::app::plural(n, "value")));
                             self.clipboard = Some(crate::copyfmt::Clip::text(text));
                         }
                         Ok(JobResult::Clip(clip, status)) => {
@@ -889,24 +923,29 @@ impl Tab {
                         }
                         Ok(JobResult::Exported(n)) => {
                             self.status = Some(format!(
-                                "exported {n} rows in {:.1} s",
+                                "Exported {} in {:.1} s",
+                                crate::app::plural(n, "row"),
                                 ms.unwrap_or(0.0) / 1e3
                             ));
                         }
                         // Superseded by newer input: nothing to report.
                         Err(e) if e == "cancelled" => {
                             if !self.pending && self.hits_for == self.search {
+                                self.place = None;
                                 self.status = Some(
-                                    "cancelled: the rows shown are those of the previous filter / sort".into(),
+                                    "Cancelled: the rows shown are those of the previous filter / sort".into(),
                                 );
                             }
                         }
-                        Err(e) => self.status = Some(format!("error: {e}")),
+                        Err(e) => self.status = Some(format!("Error: {e}")),
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.job = None,
                 Err(_) => {}
             }
+        }
+        if self.ready() && self.around_wanted.is_some() {
+            crate::around::restore(self);
         }
         // Typing: wait for a pause, and stop work the new input supersedes.
         if self.search != self.search_seen {
@@ -1006,6 +1045,21 @@ impl Tab {
         // Also while input waits for its pause: the query starts on a later
         // frame, and nothing else would cause one (D-055).
         self.job.is_some() || self.loader.is_some() || !settled
+    }
+
+    /// Shows rows computed earlier, the answer to `query`.
+    pub(crate) fn show_again(
+        &mut self,
+        view: View,
+        query: Option<Query>,
+        sigma_sorted: Option<(bool, usize)>,
+    ) {
+        self.view = view;
+        self.last_query = query;
+        self.sigma_sorted = sigma_sorted;
+        self.view_gen += 1;
+        self.rows_key = None;
+        self.update_hits();
     }
 
     fn update_hits(&mut self) {
@@ -1194,6 +1248,40 @@ impl Tab {
         order
     }
 
+    /// Time columns open wide enough for a whole timestamp, decimals and
+    /// offset included, once the first row is there; `again` once their
+    /// format is known or another time zone is shown. A width set by hand
+    /// or by a session stays.
+    fn fit_times(&mut self, again: bool) {
+        if (self.times_fitted.is_some() && !again) || self.table.row_count() == 0 {
+            return;
+        }
+        let before = self.times_fitted.take().unwrap_or_default();
+        let mut fitted = HashMap::new();
+        for (c, v) in self
+            .table
+            .row_fields(0)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            let last = before.get(&c).copied().unwrap_or(TIME_WIDTH);
+            if v.is_empty() || self.widths.get(&c) != Some(&last) {
+                continue;
+            }
+            let shown = match self.kind(c) {
+                Kind::Time(f) => self.tz.convert(v, f),
+                _ => None,
+            };
+            // About 7.5 px a character at the default grid font.
+            let n = shown.as_ref().unwrap_or(v).chars().count();
+            let w = (n as f32 * 7.6 + 14.0).clamp(150.0, 274.0);
+            self.widths.insert(c, w);
+            fitted.insert(c, w);
+        }
+        self.times_fitted = Some(fitted);
+    }
+
     /// Syncs grid widths from the per-column widths.
     pub fn sync_widths(&mut self) {
         self.sync_grouped_cols();
@@ -1241,7 +1329,33 @@ impl Tab {
         self.rows_key = None;
     }
 
+    /// Tags set since the last saved or loaded session (D-118).
+    pub fn unsaved_tags(&self) -> bool {
+        self.tags_unsaved && !self.tags.is_empty()
+    }
+
+    /// Tags `row` with a note.
+    pub fn set_note(&mut self, row: u32, text: String) {
+        self.tags.insert(row, text);
+        self.tags_unsaved = true;
+        self.rows_key = None;
+        if self.tagged_only {
+            self.requery();
+        }
+    }
+
+    /// Changes each time the rows on screen do.
+    pub fn view_gen(&self) -> u64 {
+        self.view_gen
+    }
+
+    /// The rows were read and filtered at least once.
+    pub fn shown(&self) -> bool {
+        self.view_gen > 0
+    }
+
     pub fn toggle_tag(&mut self, row: u32) {
+        self.tags_unsaved = true;
         if self.tags.remove(&row).is_none() {
             self.tags.insert(row, String::new());
         }
@@ -1263,19 +1377,28 @@ impl Tab {
             .take(MAX + 1)
             .collect();
         if rows.len() > MAX {
-            self.status = Some("not tagged: more than 1 000 000 rows selected".into());
+            self.status = Some("Not tagged: more than 1,000,000 rows selected".into());
             return;
         }
         for &r in &rows {
             self.tags.entry(r).or_default();
         }
+        self.tags_unsaved = true;
         self.status = Some(format!(
-            "tagged {} rows",
-            crate::app::fmt_n(rows.len() as u64)
+            "Tagged {}",
+            crate::app::plural(rows.len() as u64, "row")
         ));
         self.rows_key = None;
         if self.tagged_only {
             self.requery();
+        }
+    }
+
+    /// Text marked in the cells: the search, else the IOC filtered to.
+    pub fn find_text(&self) -> String {
+        match &self.iocs.focus {
+            Some(f) if self.search.is_empty() && !f.not => f.value.clone().unwrap_or_default(),
+            _ => self.search.clone(),
         }
     }
 

@@ -388,33 +388,33 @@ pub fn poll(t: &mut Tab, case_sensitive: bool) -> bool {
 pub fn menu(ui: &mut Ui, cur: Option<(Mode, Scope)>) -> Option<(Mode, Scope)> {
     let (mode, scope) = cur.unwrap_or_default();
     let mut out = None;
-    ui.menu_button("Highlight duplicates / unique", |ui| {
+    crate::widgets::menu_button(ui, "Highlight duplicates or unique values", |ui| {
         for (m, label) in [
             (Mode::Off, "Off"),
-            (Mode::Duplicates, "Highlight duplicates"),
-            (Mode::Unique, "Highlight unique values (appear once)"),
+            (Mode::Duplicates, "Duplicates"),
+            (Mode::Unique, "Unique values (seen once)"),
             (Mode::Both, "Both"),
-            (Mode::Values, "Color each value (its own color)"),
+            (Mode::Values, "Each value in its own color"),
         ] {
-            if ui.selectable_label(mode == m, label).clicked() {
+            if ui.radio(mode == m, label).clicked() {
                 out = Some((m, scope));
                 ui.close();
             }
         }
         ui.separator();
-        ui.label("Count over:");
+        crate::widgets::menu_title(ui, "Count over");
         ui.add_enabled_ui(!matches!(mode, Mode::Off | Mode::Values), |ui| {
             for (s, label) in [
-                (Scope::View, "the filtered view"),
-                (Scope::File, "the whole file"),
+                (Scope::View, "The filtered view"),
+                (Scope::File, "The whole file"),
             ] {
-                if ui.selectable_label(scope == s, label).clicked() {
+                if ui.radio(scope == s, label).clicked() {
                     out = Some((mode, s));
                     ui.close();
                 }
             }
         });
-        ui.label("Blank cells are ignored; case follows the Aa setting.");
+        crate::widgets::menu_title(ui, "Blank cells are ignored; case follows the Aa setting");
     });
     out
 }

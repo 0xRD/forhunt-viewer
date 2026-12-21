@@ -15,6 +15,9 @@ ignore = [
     # `wevt_templates` feature, which forhunt-core does not enable, so the code
     # is not compiled in (same entry and reasoning as forhunt, its D-057).
     { id = "RUSTSEC-2026-0431", reason = "in evtx's wevt_templates feature, which is not compiled in" },
+    # `chrono` is unmaintained, no known vulnerability and no newer version;
+    # via forhunt-core -> evtx -> winstructs. The viewer does not use it.
+    { id = "RUSTSEC-2026-0543", reason = "transitive via evtx/winstructs; unmaintained, no vulnerability" },
     # zbus_names / zvariant / zvariant_derive were folded back into the zbus
     # crate (announcement: z-galaxy/zbus#2043); "unmaintained" as standalone
     # crates, no vulnerability. Pulled in by accesskit (screen readers on

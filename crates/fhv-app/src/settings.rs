@@ -15,6 +15,8 @@ pub struct Settings {
     /// Evidence path used in copied `forhunt show` commands.
     pub evidence: String,
     pub detail_pane: bool,
+    /// The detail pane leaves out the row's empty fields.
+    pub detail_hide_empty: bool,
     /// Recently applied queries, newest first.
     pub query_history: Vec<String>,
     /// Query conditions without `cs` / `ci` match case.
@@ -50,6 +52,8 @@ pub struct Settings {
     pub group_sort: fhv_engine::group::GroupSort,
     /// Sigma detection rules (D-101).
     pub sigma: crate::sigma::SigmaSettings,
+    /// Lookups of IOCs (never the keys: those are in the OS store).
+    pub lookups: crate::lookup::LookupSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -91,6 +95,7 @@ impl Default for Settings {
             recent: Vec::new(),
             evidence: String::new(),
             detail_pane: true,
+            detail_hide_empty: false,
             query_history: Vec::new(),
             query_case_sensitive: false,
             search_only_matches: true,
@@ -110,6 +115,7 @@ impl Default for Settings {
             group_collapsed: true,
             group_sort: fhv_engine::group::GroupSort::CountDesc,
             sigma: Default::default(),
+            lookups: Default::default(),
         }
     }
 }

@@ -1,5 +1,65 @@
 # Changelog
 
+## 0.11.0 (2026-12-21)
+
+- **Show events around this time**: right-click a cell (or a field in the
+  detail pane, or press Ctrl+E) to see everything that happened 1, 5 or 30
+  minutes before and after it, whatever filters are in force. *Back to
+  previous view* (Ctrl+Shift+E) brings back your filters, query, search,
+  sort, grouping, selection and position. A checkbox keeps only the same
+  computer. Sessions save both views.
+- **IOCs tab** (Detection > *List IOCs*): the addresses, domains, URLs, hashes
+  and e-mail addresses of a file, with their number of events, first and last
+  time. Double-click one to see its events; *Look up in IOCs* on a cell or a
+  detail value goes the other way.
+- **Check IOCs at AbuseIPDB and VirusTotal** in one click with your own API
+  key, kept in the system's credential store. Nothing is sent without a click,
+  and internal values never are.
+
+A pass over the whole interface: same density, fewer surprises.
+
+- **Nothing is lost by accident.** Closing a tab, reopening it with other
+  options or quitting asks first when tags or notes are not in a saved
+  session.
+- **Notes** go to the row they were opened for, even if another tab came to
+  the front meanwhile, and *Cancel* no longer leaves the row tagged.
+- **Dialogs** open centered below the menus, fit the window, and close with
+  Esc. *Go to row* has a button and says why a number was not found.
+- **Menus** are grouped by task, most used first, with the shortcuts of your
+  system (⌘ on macOS). A menu holding a checkbox or a field stays open while
+  you use it. The headers of ★, `#` and the Sigma columns have a menu.
+- **Filter from the detail pane**: right-click a value to filter to it or
+  exclude it. *Hide empty fields* shortens long rows.
+- **Filter editor**: Enter adds the condition, an empty one cannot be added,
+  counts follow the view, and the value list sorts by most common, rarest or
+  name. The funnel of a column is lit for a value list too.
+- **Time columns** open wide enough for the whole timestamp, and their filter
+  editor starts on *between*.
+- **Query bar**: suggestions and errors float under the field, so the grid no
+  longer jumps while you type. The arrow keys choose a suggestion.
+- **Columns dialog**: search; dragging moves the row you hold; *Reset order*
+  leaves hidden columns hidden.
+- The wheel scrolls the grid while a filter or search field has the focus.
+- Settings is split into pages. *Clear index cache* moved there from View,
+  and *Freeze* from the toolbar to the header menu and View.
+- An empty window offers to open files, a folder or a recent file; a view
+  without rows says so and offers *Show all rows*.
+- Clearer, consistent wording: *Only matches*, *Tagged*, *Bad rows*... Entries
+  that cannot be used are greyed and say why. The Search and Query fields line
+  up, and *Aa* is after the query field.
+- New shortcuts: Ctrl+T (tag), Ctrl+Tab (next tab), Ctrl+, (settings).
+
+Fixed:
+
+- Coloring rules: *Count rows* could show numbers from an earlier view or
+  condition.
+- Time columns were cut after a change of time zone.
+- In a small window, texts of the status bar overlapped, the buttons of the
+  date format dialog were off screen, and the coloring rules dialog was wider
+  than its title.
+- `serde_json` 1.0.157: a crafted JSON text could overflow the stack
+  (RUSTSEC-2026-0650).
+
 ## 0.10.2 (2026-12-18)
 
 - **Pan the grid** (#47): hold the middle mouse button and drag to move the

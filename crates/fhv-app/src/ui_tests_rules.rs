@@ -292,7 +292,7 @@ fn rule_sets_save_load_rename_delete() {
     wait(&mut h, idle);
     h.state_mut().rules_dlg = Some(Default::default());
     h.run_steps(2);
-    h.get_by_label_contains("changes are saved as you make them");
+    h.get_by_label_contains("Changes are saved as you make them");
     h.get_by_label("set name").focus();
     h.run_steps(1);
     h.get_by_label("set name").type_text("Logons");

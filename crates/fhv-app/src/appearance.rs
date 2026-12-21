@@ -9,12 +9,24 @@ use crate::fonts;
 use crate::grid::Style;
 use crate::settings::{self, GridFont, Settings};
 use crate::theme::{self, Theme};
+use crate::widgets;
 
 /// A loaded font, None for a bundled one.
 type FontLoad = Option<Result<egui::FontData, String>>;
 
+/// Pages of the Settings dialog.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Page {
+    #[default]
+    Look,
+    Data,
+    Rules,
+    Lookups,
+}
+
 pub struct State {
     pub settings_open: bool,
+    pub page: Page,
     /// Theme under the pointer in a picker this frame / the last one
     /// (previewed while hovered).
     hovered: Option<String>,
@@ -41,6 +53,7 @@ impl State {
         let (user_themes, theme_errors) = theme::load_dir(&config_dir.join("themes"));
         State {
             settings_open: false,
+            page: Page::default(),
             hovered: None,
             preview: None,
             applied: String::new(),
@@ -169,18 +182,24 @@ impl State {
     /// Theme entries (View > Theme, and the settings dialog): hover
     /// previews, click keeps.
     pub fn theme_picker(&mut self, ui: &mut Ui, s: &mut Settings) {
+        self.theme_columns(std::slice::from_mut(ui), s);
+    }
+
+    fn theme_columns(&mut self, cols: &mut [Ui], s: &mut Settings) {
         let cur = s.theme_name();
         let names: Vec<String> = std::iter::once(theme::SYSTEM.to_string())
             .chain(theme::builtin().iter().map(|t| t.name.clone()))
             .chain(self.user_themes.iter().map(|t| t.name.clone()))
             .collect();
-        for n in names {
+        let per = names.len().div_ceil(cols.len());
+        for (i, n) in names.into_iter().enumerate() {
+            let ui = &mut cols[i / per];
             let label = if n == theme::SYSTEM {
                 "System (follows the OS)".to_string()
             } else {
                 n.clone()
             };
-            let r = ui.selectable_label(cur == n, label);
+            let r = ui.radio(cur == n, label);
             if r.hovered() {
                 self.hovered = Some(n.clone());
             }
@@ -190,68 +209,76 @@ impl State {
                 s.save();
             }
         }
+        let ui = &mut cols[0];
         for e in &self.theme_errors {
             ui.label(RichText::new(e).color(ui.visuals().warn_fg_color).small());
         }
     }
 
-    /// `extra`: sections owned by the app (Detection rules), shown last.
+    /// `extra`: what the app itself owns of a page (index cache, rules).
     pub fn settings_window(
         &mut self,
         ctx: &egui::Context,
         s: &mut Settings,
-        extra: &mut dyn FnMut(&mut Ui, &mut Settings),
+        extra: &mut dyn FnMut(&mut Ui, &mut Settings, Page),
     ) {
         if !self.settings_open {
             return;
         }
-        let mut open = true;
-        egui::Window::new("Settings")
-            .open(&mut open)
-            .default_width(440.0)
-            .default_height(640.0)
-            // Below the menu bar and toolbars, not over them.
-            .default_pos([24.0, 150.0])
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("settings_scroll")
-                    .show(ui, |ui| {
-                        self.settings_body(ui, s);
-                        ui.separator();
-                        extra(ui, s);
+        self.settings_open =
+            widgets::Dialog::new("Settings", 610.0)
+                .height(600.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        for (p, name) in [
+                            (Page::Look, "Appearance"),
+                            (Page::Data, "Copy, groups, cache"),
+                            (Page::Rules, "Detection rules (Sigma)"),
+                            (Page::Lookups, "Lookups"),
+                        ] {
+                            ui.selectable_value(&mut self.page, p, name);
+                        }
                     });
-            });
-        if !open {
-            self.settings_open = false;
-        }
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt(("settings_scroll", self.page as u8))
+                        .auto_shrink(false)
+                        .show(ui, |ui| match self.page {
+                            Page::Look => self.look_page(ui, s),
+                            Page::Data => {
+                                data_page(ui, s);
+                                extra(ui, s, Page::Data);
+                            }
+                            p @ (Page::Rules | Page::Lookups) => extra(ui, s, p),
+                        });
+                });
     }
 
-    fn settings_body(&mut self, ui: &mut Ui, s: &mut Settings) {
-        egui::CollapsingHeader::new("Theme")
-            .default_open(true)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("themes")
-                    .max_height(180.0)
-                    .show(ui, |ui| self.theme_picker(ui, s));
-                let credit = &theme::current(ui.ctx()).credit;
-                if !credit.is_empty() {
-                    ui.label(RichText::new(credit).small().weak());
-                }
-            });
+    fn look_page(&mut self, ui: &mut Ui, s: &mut Settings) {
+        widgets::section(ui, "Theme");
+        ui.push_id("themes", |ui| {
+            ui.columns(2, |cols| self.theme_columns(cols, s));
+        });
+        let credit = &theme::current(ui.ctx()).credit;
+        if !credit.is_empty() {
+            widgets::hint(ui, credit.clone());
+        }
         ui.separator();
-        ui.strong("Grid font");
+        widgets::section(ui, "Grid font");
         self.font_picker(ui, s);
         ui.horizontal(|ui| {
             ui.label("Size");
             let mut v = s.grid_font_size;
+            let (a, b, c) = (Key::Equals, Key::Minus, Key::Num0);
+            let ctx = ui.ctx().clone();
+            let key = |k| widgets::cmd(&ctx, k);
             if ui
                 .add(
                     egui::Slider::new(&mut v, settings::FONT_MIN..=settings::FONT_MAX)
                         .step_by(0.5)
                         .suffix(" pt"),
                 )
-                .on_hover_text("also Ctrl+wheel, Ctrl+= / Ctrl+- / Ctrl+0")
+                .on_hover_text(format!("also {} / {} / {}", key(a), key(b), key(c)))
                 .changed()
             {
                 s.grid_font_size = settings::clamp_size(v);
@@ -260,8 +287,14 @@ impl State {
         });
         let preview =
             "2024-03-11 10:00:00.0000000  4624  C:\\Windows\\System32  0x8020000000000000";
-        ui.label(RichText::new(preview).font(FontId::new(s.grid_font_size, fonts::grid_family())));
+        ui.add(
+            egui::Label::new(
+                RichText::new(preview).font(FontId::new(s.grid_font_size, fonts::grid_family())),
+            )
+            .truncate(),
+        );
         ui.separator();
+        widgets::section(ui, "Interface");
         ui.horizontal(|ui| {
             ui.label("UI scale");
             // Applied when the drag ends: zooming under the pointer
@@ -282,55 +315,9 @@ impl State {
                 s.save();
             }
         });
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Ctrl+C copies the selection as");
-            let before = (s.copy_format, s.copy_csv_delim);
-            egui::ComboBox::from_id_salt("copy_format")
-                .selected_text(s.copy_format.label())
-                .show_ui(ui, |ui| {
-                    for f in crate::copyfmt::Format::ALL {
-                        ui.selectable_value(&mut s.copy_format, f, f.label());
-                    }
-                });
-            ui.label("CSV delimiter");
-            ui.radio_value(&mut s.copy_csv_delim, ',', ",");
-            ui.radio_value(&mut s.copy_csv_delim, ';', ";");
-            if before != (s.copy_format, s.copy_csv_delim) {
-                s.save();
-            }
-        });
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("New groupings:");
-            let before = (s.group_collapsed, s.group_sort);
-            ui.checkbox(&mut s.group_collapsed, "start collapsed");
-            egui::ComboBox::from_id_salt("group_sort")
-                .selected_text(
-                    crate::groups::SORTS
-                        .iter()
-                        .find(|x| x.0 == s.group_sort)
-                        .map_or("", |x| x.1),
-                )
-                .show_ui(ui, |ui| {
-                    for (v, label) in crate::groups::SORTS {
-                        ui.selectable_value(&mut s.group_sort, v, label);
-                    }
-                });
-            if before != (s.group_collapsed, s.group_sort) {
-                s.save();
-            }
-        });
+        ui.add_space(6.0);
         if ui
-            .checkbox(&mut s.hide_grouped_cols, "Hide grouped columns in new tabs")
-            .on_hover_text("the grouped columns' values are already in the group headers")
-            .changed()
-        {
-            s.save();
-        }
-        ui.separator();
-        if ui
-            .button("Reset to default")
+            .button("Reset appearance")
             .on_hover_text("Dark theme, JetBrains Mono 12.5 pt, UI scale 100 %")
             .clicked()
         {
@@ -405,7 +392,7 @@ impl State {
                     .desired_width(140.0),
             );
             if ui
-                .checkbox(&mut s.mono_only, "monospaced only")
+                .checkbox(&mut s.mono_only, "Monospaced only")
                 .on_hover_text("aligned hex values and paths")
                 .changed()
             {
@@ -416,7 +403,7 @@ impl State {
             None => {
                 ui.horizontal(|ui| {
                     spinner(ui);
-                    ui.label("listing installed fonts…");
+                    ui.label("Listing installed fonts…");
                 });
             }
             Some(fams) => {
@@ -452,6 +439,68 @@ impl State {
     pub fn font_busy(&self) -> bool {
         self.loading.is_some() || self.font_applied.is_none()
     }
+}
+
+/// Copy format, grouping.
+fn data_page(ui: &mut Ui, s: &mut Settings) {
+    widgets::section(ui, "Copy");
+    egui::Grid::new("copy_settings")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            let before = (s.copy_format, s.copy_csv_delim);
+            ui.label(format!(
+                "{} copies the selection as",
+                widgets::cmd(ui.ctx(), Key::C)
+            ));
+            egui::ComboBox::from_id_salt("copy_format")
+                .selected_text(s.copy_format.label())
+                .show_ui(ui, |ui| {
+                    for f in crate::copyfmt::Format::ALL {
+                        ui.selectable_value(&mut s.copy_format, f, f.label());
+                    }
+                });
+            ui.end_row();
+            ui.label("CSV delimiter");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut s.copy_csv_delim, ',', "Comma");
+                ui.radio_value(&mut s.copy_csv_delim, ';', "Semicolon");
+            });
+            ui.end_row();
+            if before != (s.copy_format, s.copy_csv_delim) {
+                s.save();
+            }
+        });
+    ui.separator();
+    widgets::section(ui, "New groupings");
+    let before = (s.group_collapsed, s.group_sort);
+    ui.checkbox(&mut s.group_collapsed, "Start collapsed");
+    ui.horizontal(|ui| {
+        ui.label("Order");
+        egui::ComboBox::from_id_salt("group_sort")
+            .selected_text(
+                crate::groups::SORTS
+                    .iter()
+                    .find(|x| x.0 == s.group_sort)
+                    .map_or("", |x| x.1),
+            )
+            .show_ui(ui, |ui| {
+                for (v, label) in crate::groups::SORTS {
+                    ui.selectable_value(&mut s.group_sort, v, label);
+                }
+            });
+    });
+    if before != (s.group_collapsed, s.group_sort) {
+        s.save();
+    }
+    if ui
+        .checkbox(&mut s.hide_grouped_cols, "Hide grouped columns in new tabs")
+        .on_hover_text("the grouped columns' values are already in the group headers")
+        .changed()
+    {
+        s.save();
+    }
+    ui.separator();
 }
 
 /// Row height for a grid font size (20 px at the default 12.5).
