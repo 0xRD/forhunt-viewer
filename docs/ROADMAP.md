@@ -7,6 +7,8 @@ Open work, roughly by priority.
   the payload is parsed (rows of plans with gated rules only); keep detection
   results in sessions; Sigma level as one key of a multi-column sort, and
   the Sigma columns in Export (#44, D-115, D-116).
+- IOCs: match a file against your own IOC list, look for one IOC in every open
+  file, keep the results of the checks in sessions, Unicode domains.
 - Column statistics and a time histogram.
 - Per-tool column layouts.
 - Leftover from the 0.5.0 issues: screenshots of the header contrast

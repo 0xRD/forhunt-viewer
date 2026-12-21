@@ -24,15 +24,19 @@ It is the graphical companion of
 - **Sigma detection.** *Detect* runs 4,000+ Sigma / Hayabusa rules over the
   timeline in seconds. Hits are marked by level, the panel filters to a rule,
   and the detail pane names the rules of each row.
+- **IOCs.** Lists the addresses, domains, URLs and hashes of a file, goes from
+  each to its events and back, and checks them at AbuseIPDB and VirusTotal in
+  one click, with your own key and only when you ask.
+- **What else happened then?** Everything 1, 5 or 30 minutes around an event,
+  whatever the filters, and one click back.
 - **Analyst tools.** Grouping, coloring rules, duplicates, tags and notes,
   time zones, copy as Markdown / HTML / CSV, export, sessions, themes.
 - **Forensically sound.** Read-only. Nothing is ever written next to or into
   the evidence.
 
-<p>
-  <img src="docs/screenshots/detail.png" width="300" alt="Detail pane: level, rule and author for each match, then the row's fields">
-  <img src="docs/screenshots/rules.png" width="520" alt="Settings: public rule sets, downloaded only when you ask">
-</p>
+![IOCs tab: addresses, domains, URLs and hashes of the file, with their events and VirusTotal results](docs/screenshots/iocs.png)
+
+![Right-click a row: show events around this time](docs/screenshots/around.png)
 
 Rule sets (hayabusa-rules, SigmaHQ and others) are downloaded only when you
 click *Download* in Settings, each under its own licence.

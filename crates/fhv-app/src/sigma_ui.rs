@@ -3,6 +3,7 @@
 //! rules of a row in the detail pane, and the Detection rules section of
 //! Settings.
 
+use crate::widgets::{Icon, icon_button};
 use eframe::egui::{self, Color32, RichText, Ui};
 
 use crate::sigma::{Focus, LEVELS, Library, SigmaSettings, level_color};
@@ -73,16 +74,14 @@ pub fn toolbar(ui: &mut Ui, t: &mut Tab, lib: &Library) -> Option<Action> {
                 .show_percentage(),
         )
         .on_hover_text(text);
-        if ui
-            .small_button("×")
-            .on_hover_text("stop detection (Esc)")
-            .clicked()
-        {
+        if icon_button(ui, Icon::Close, "Stop detection", "stop detection (Esc)").clicked() {
             t.sigma.cancel();
         }
         return None;
     }
     let why = blocked(t, lib);
+    let shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    let key = crate::widgets::keys(ui.ctx(), shift, egui::Key::D);
     match &t.sigma.result {
         None => {
             // Without usable rules the button stays enabled: Run opens the
@@ -90,15 +89,19 @@ pub fn toolbar(ui: &mut Ui, t: &mut Tab, lib: &Library) -> Option<Action> {
             let can = t.ready() && !lib.loading() && lib.download.is_none();
             let tip = match &lib.set {
                 _ if lib.ready().is_some() => {
-                    "Run the Sigma detection rules over the whole file (Ctrl+Shift+D). \
-                     Matched rows get a level mark in the row gutter and are listed in the \
-                     Detections panel."
+                    format!(
+                        "Run the Sigma detection rules over the whole file ({key}). Matched \
+                         rows get a level mark in the row gutter and are listed in the \
+                         detections panel."
+                    )
                 }
                 Some(_) => {
                     "No rule loaded with these settings (minimum level, folders): click to open them"
+                        .into()
                 }
                 None => {
                     "No detection rules yet: click to download them or add a rules folder (Settings)"
+                        .into()
                 }
             };
             let r = ui
@@ -119,30 +122,29 @@ pub fn toolbar(ui: &mut Ui, t: &mut Tab, lib: &Library) -> Option<Action> {
                 .find(|&l| !res.level[l as usize].is_empty())
                 .unwrap_or(0);
             let label = if n == 0 {
-                RichText::new("no detection")
+                RichText::new("No detections")
             } else {
-                RichText::new(format!("{} detections", crate::app::fmt_n(n)))
-                    .color(level_fg(ui, top))
+                RichText::new(crate::app::plural(n, "detection")).color(level_fg(ui, top))
             };
             if ui
                 .selectable_label(t.sigma.panel, label)
-                .on_hover_text("show / hide the Detections panel")
+                .on_hover_text("show / hide the detections panel")
                 .clicked()
             {
                 t.sigma.panel = !t.sigma.panel;
             }
             let stale = t.sigma.stale(lib.generation);
             let rerun = if stale {
-                egui::Button::new(RichText::new("Re-run").color(ui.visuals().warn_fg_color))
+                egui::Button::new(RichText::new("Run again").color(ui.visuals().warn_fg_color))
             } else {
                 egui::Button::new("Run again")
             };
             let r = ui
                 .add_enabled(why.is_none(), rerun)
                 .on_hover_text(if stale {
-                    "The rules changed since this run (Settings): run again"
+                    format!("the rules changed since this run: run them again ({key})")
                 } else {
-                    "run the detection again (Ctrl+Shift+D)"
+                    format!("run the detection again ({key})")
                 });
             if r.clicked() {
                 act = Some(Action::Run);
@@ -150,7 +152,7 @@ pub fn toolbar(ui: &mut Ui, t: &mut Tab, lib: &Library) -> Option<Action> {
         }
     }
     if let Some(e) = &t.sigma.error {
-        ui.colored_label(ui.visuals().error_fg_color, "detection failed")
+        ui.colored_label(ui.visuals().error_fg_color, "Detection failed")
             .on_hover_text(e);
     }
     act
@@ -163,44 +165,46 @@ pub fn panel(ui: &mut Ui, t: &mut Tab, lib: &Library) -> (Option<Action>, bool) 
     ui.horizontal(|ui| {
         ui.heading("Detections");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .small_button("×")
-                .on_hover_text("close the panel")
-                .clicked()
-            {
+            if icon_button(ui, Icon::Close, "Close detections", "close the panel").clicked() {
                 t.sigma.panel = false;
             }
         });
     });
     let Some(res) = t.sigma.result.clone() else {
         if let Some((text, frac)) = t.sigma.progress() {
-            ui.add(egui::ProgressBar::new(frac).text("running"));
+            ui.add(egui::ProgressBar::new(frac).text("Running"));
             ui.label(RichText::new(text).small().weak());
         } else {
-            ui.label("Run the detection rules over this file with Detect in the toolbar.");
+            ui.label(
+                RichText::new("Run the detection rules over this file with Detect in the toolbar.")
+                    .weak(),
+            );
         }
         return (act, changed);
     };
     let rules = res.set.rules();
     ui.label(
         RichText::new(format!(
-            "{} rows matched by {} of {} rules; {} rows read in {:.1} s",
-            crate::app::fmt_n(res.all.len()),
+            "{} matched by {} of {}",
+            crate::app::plural(res.all.len(), "row"),
             crate::app::fmt_n(res.hits.len() as u64),
-            crate::app::fmt_n(rules.len() as u64),
-            crate::app::fmt_n(res.read),
-            res.ms / 1e3
+            crate::app::plural(rules.len() as u64, "rule"),
         ))
         .small()
         .weak(),
-    );
+    )
+    .on_hover_text(format!(
+        "{} read in {:.1} s",
+        crate::app::plural(res.read, "row"),
+        res.ms / 1e3
+    ));
     if t.sigma.stale(lib.generation) {
         ui.horizontal(|ui| {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 "The rules changed since this run.",
             );
-            if ui.small_button("Re-run").clicked() {
+            if ui.small_button("Run again").clicked() {
                 act = Some(Action::Run);
             }
         });
@@ -235,9 +239,11 @@ pub fn panel(ui: &mut Ui, t: &mut Tab, lib: &Library) -> (Option<Action>, bool) 
             }
             let f = Focus::AtLeast(l);
             let name = if l == 5 {
-                "critical".to_string()
+                "Critical".to_string()
             } else {
-                format!("{}+", LEVELS[l as usize])
+                let mut name = LEVELS[l as usize].to_string();
+                name[..1].make_ascii_uppercase();
+                name + "+"
             };
             let text =
                 RichText::new(format!("{name} ({})", crate::app::fmt_n(n))).color(level_fg(ui, l));
@@ -303,15 +309,7 @@ pub fn panel(ui: &mut Ui, t: &mut Tab, lib: &Library) -> (Option<Action>, bool) 
             for item in &items[range] {
                 match item {
                     Item::Level(l) => {
-                        ui.add_sized(
-                            [ui.available_width(), row_h],
-                            egui::Label::new(
-                                RichText::new(LEVELS[*l as usize].to_uppercase())
-                                    .small()
-                                    .strong()
-                                    .color(level_fg(ui, *l)),
-                            ),
-                        );
+                        ui.horizontal(|ui| badge(ui, *l));
                     }
                     Item::Rule(i) => {
                         let (r, rows) = &res.hits[*i];
@@ -324,23 +322,41 @@ pub fn panel(ui: &mut Ui, t: &mut Tab, lib: &Library) -> (Option<Action>, bool) 
                             }
                             _ => rule.title.clone(),
                         };
-                        let label = match res.bursts.get(r) {
+                        let count = match res.bursts.get(r) {
                             // A correlation: its bursts, and the rows in them.
                             Some(b) => format!(
-                                "{} ({} × {} rows)",
-                                title,
+                                "{} × {} rows",
                                 crate::app::fmt_n(*b as u64),
                                 crate::app::fmt_n(rows.len())
                             ),
-                            None => format!("{} ({})", title, crate::app::fmt_n(rows.len())),
+                            None => crate::app::fmt_n(rows.len()),
                         };
                         let resp = ui
                             .horizontal(|ui| {
-                                badge(ui, rule.level);
-                                // Long titles are cut (full title on hover): the panel keeps its width.
-                                ui.add(egui::Button::selectable(on, label).truncate())
+                                // Long titles are cut (full title on hover), never
+                                // their count: the panel keeps its width.
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(RichText::new(&count).weak());
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Button::selectable(on, title.as_str())
+                                                        .truncate(),
+                                                )
+                                            },
+                                        )
+                                        .inner
+                                    },
+                                )
+                                .inner
                             })
                             .inner;
+                        let name = format!("{title} ({count})");
+                        ui.ctx()
+                            .accesskit_node_builder(resp.id, |n| n.set_label(name));
                         let resp = resp.on_hover_ui(|ui| rule_card(ui, rule, false));
                         if resp.clicked() {
                             set_focus = Some(if on { None } else { Some(f) });
@@ -471,9 +487,8 @@ pub fn detail(ui: &mut Ui, t: &Tab, row: u32) {
     }
     egui::CollapsingHeader::new(
         RichText::new(format!(
-            "Sigma: {} rule{}",
-            rs.len(),
-            if rs.len() == 1 { "" } else { "s" }
+            "Sigma: {}",
+            crate::app::plural(rs.len() as u64, "rule")
         ))
         .strong(),
     )
@@ -584,7 +599,7 @@ pub fn settings(ui: &mut Ui, s: &mut SigmaSettings, lib: &mut Library) -> bool {
                     Some(d) if d.slug == src.slug => {
                         crate::appearance::spinner(ui);
                         ui.label(format!(
-                            "downloading… {:.1} MB ({:.0} s)",
+                            "Downloading… {:.1} MB ({:.0} s)",
                             d.bytes.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
                             d.started.elapsed().as_secs_f64()
                         ));
@@ -628,7 +643,7 @@ pub fn settings(ui: &mut Ui, s: &mut SigmaSettings, lib: &mut Library) -> bool {
                                     }
                                     Err(e) => {
                                         lib.message =
-                                            Some((src.slug, Err(format!("cannot delete: {e}"))))
+                                            Some((src.slug, Err(format!("Cannot delete: {e}"))))
                                     }
                                 }
                             }
@@ -665,11 +680,7 @@ pub fn settings(ui: &mut Ui, s: &mut SigmaSettings, lib: &mut Library) -> bool {
     let mut remove = None;
     for (i, f) in s.folders.iter().enumerate() {
         ui.horizontal(|ui| {
-            if ui
-                .small_button("×")
-                .on_hover_text("remove this folder")
-                .clicked()
-            {
+            if icon_button(ui, Icon::Close, "Remove folder", "remove this folder").clicked() {
                 remove = Some(i);
             }
             // How this folder's rules use their logsource.
@@ -694,7 +705,9 @@ pub fn settings(ui: &mut Ui, s: &mut SigmaSettings, lib: &mut Library) -> bool {
                 }
                 changed = true;
             }
-            ui.label(f.display().to_string());
+            let path = f.display().to_string();
+            ui.add(egui::Label::new(&path).truncate())
+                .on_hover_text(path);
         });
     }
     if let Some(i) = remove {
@@ -772,14 +785,14 @@ pub fn settings(ui: &mut Ui, s: &mut SigmaSettings, lib: &mut Library) -> bool {
     if lib.loading() {
         ui.horizontal(|ui| {
             crate::appearance::spinner(ui);
-            ui.label("loading rules…");
+            ui.label("Loading rules…");
         });
     } else if let (Some(set), Some(rep)) = (&lib.set, &lib.report) {
         ui.label(
             RichText::new(format!(
-                "{} rules loaded from {} files.",
-                crate::app::fmt_n(set.len() as u64),
-                crate::app::fmt_n(rep.files as u64)
+                "{} loaded from {}.",
+                crate::app::plural(set.len() as u64, "rule"),
+                crate::app::plural(rep.files as u64, "file")
             ))
             .small(),
         );
@@ -797,8 +810,11 @@ pub fn settings(ui: &mut Ui, s: &mut SigmaSettings, lib: &mut Library) -> bool {
         }
         if !rep.errors.is_empty() {
             egui::CollapsingHeader::new(
-                RichText::new(format!("{} rule files not loaded", rep.errors.len()))
-                    .color(ui.visuals().warn_fg_color),
+                RichText::new(format!(
+                    "{} not loaded",
+                    crate::app::plural(rep.errors.len() as u64, "rule file")
+                ))
+                .color(ui.visuals().warn_fg_color),
             )
             .id_salt("sigma_errors")
             .show(ui, |ui| {

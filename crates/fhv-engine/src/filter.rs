@@ -685,6 +685,16 @@ impl Engine {
         {
             return Ok(*v);
         }
+        // Indexed times: unparsable rows sort first, so one look tells a
+        // clean column without reading the file.
+        if self.kind_override(c).is_none()
+            && let Some(ci) = self.table.column_index()
+            && let Some(t) = &ci.cols[c].time
+            && let Some(&r) = t.perm.as_ref().map_or(Some(&0), |p| p.first())
+            && t.ticks.get(r as usize).is_some_and(|&x| x != i64::MIN)
+        {
+            return Ok((0, 0));
+        }
         let blank = |v: &[u8]| v.iter().all(u8::is_ascii_whitespace);
         let mut out = (0u64, 0u64);
         match self

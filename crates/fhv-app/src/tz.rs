@@ -59,8 +59,17 @@ impl Display {
     pub fn convert(&self, cell: &str, f: impl Into<Fmt>) -> Option<String> {
         let f = f.into();
         let ticks = time::parse(cell.as_bytes(), f)?;
+        if self.tz.is_none() && !f.rewrites() {
+            return None;
+        }
+        Some(self.instant(ticks))
+    }
+
+    /// An instant (100 ns ticks) in the display zone, with its offset
+    /// unless it is UTC.
+    pub fn instant(&self, ticks: i64) -> String {
         let Some(tz) = self.tz.as_ref() else {
-            return f.rewrites().then(|| time::format(ticks, 0));
+            return time::format(ticks, 0);
         };
         let secs = ticks.div_euclid(TICKS_PER_SEC);
         // Past the zone database's range: UTC, labelled as such.
@@ -69,7 +78,7 @@ impl Display {
         let sign = if off < 0 { '-' } else { '+' };
         let a = off.unsigned_abs();
         s.push_str(&format!(" {sign}{:02}:{:02}", a / 3600, a / 60 % 60));
-        Some(s)
+        s
     }
 }
 

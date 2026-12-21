@@ -62,6 +62,10 @@ pub trait GridSource {
     fn cell_tip(&self, _row: u64, _col: usize) -> Option<String> {
         None
     }
+    /// The detail pane shows whole values (the hover of a cut cell says so).
+    fn has_detail(&self) -> bool {
+        true
+    }
     /// The row is a group header (grouping, D-075): drawn across the
     /// whole width instead of cells.
     fn group_row(&self, _row: u64) -> Option<GroupRow> {
@@ -403,7 +407,21 @@ pub fn show(
             )
         });
     }
-    // Keyboard and wheel, unless a text field has focus.
+    // The wheel scrolls what is under the pointer, also while a filter or
+    // the search field has the focus.
+    if outer.hovered() {
+        let d = ui.input(|i| i.smooth_scroll_delta);
+        state.top -= d.y as f64 / st.row_h as f64;
+        state.scroll_x -= d.x;
+    }
+    // Middle-button drag pans the grid: the content follows the pointer.
+    if outer.dragged_by(PointerButton::Middle) {
+        let d = outer.drag_delta();
+        state.scroll_x -= d.x;
+        state.top -= d.y as f64 / st.row_h as f64;
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    }
+    // Keyboard, unless a text field has focus.
     let typing = ui
         .ctx()
         .memory(|m| m.focused().is_some_and(|f| f != outer.id));
@@ -418,9 +436,8 @@ pub fn show(
                 (state.selected, state.selected_col) = (Some(r), c);
             }
         }
-        let (scroll, keys, shift) = ui.input(|i| {
+        let (keys, shift) = ui.input(|i| {
             (
-                i.smooth_scroll_delta,
                 [
                     i.key_pressed(Key::ArrowDown),
                     i.key_pressed(Key::ArrowUp),
@@ -434,17 +451,6 @@ pub fn show(
                 i.modifiers.shift,
             )
         });
-        if outer.hovered() {
-            state.top -= scroll.y as f64 / st.row_h as f64;
-            state.scroll_x -= scroll.x;
-        }
-        // Middle-button drag pans the grid: the content follows the pointer.
-        if outer.dragged_by(PointerButton::Middle) {
-            let d = outer.drag_delta();
-            state.scroll_x -= d.x;
-            state.top -= d.y as f64 / st.row_h as f64;
-            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-        }
         let [down, up, pgdn, pgup, home, end, mut left, mut right] = keys;
         // Left / right close / open the selected group header.
         if (left || right)
@@ -708,24 +714,20 @@ pub fn show(
         let font = FontId::proportional(13.0);
         let color = visuals.strong_text_color();
         let suffix = src.header_suffix(c);
-        let name = painter.layout_no_wrap(src.column_name(c).to_string(), font.clone(), color);
-        let marks = painter.layout_no_wrap(suffix.clone(), font.clone(), color);
-        let room = r.width() - 2.0 * st.pad;
-        let y = r.center().y - name.size().y / 2.0;
-        let name_clip = if name.size().x + marks.size().x > room && !suffix.is_empty() {
-            let mx = r.max.x - st.pad - marks.size().x;
-            painter
-                .with_clip_rect(clip.shrink2(vec2(2.0, 0.0)))
-                .galley(pos2(mx, y), marks, color);
-            Rect::from_min_max(clip.min, pos2(mx.min(clip.max.x), clip.max.y))
-        } else {
-            let p = painter.with_clip_rect(clip.shrink2(vec2(2.0, 0.0)));
-            p.galley(pos2(r.min.x + st.pad + name.size().x, y), marks, color);
-            clip
-        };
-        painter
-            .with_clip_rect(name_clip.shrink2(vec2(2.0, 0.0)).intersect(clip))
-            .galley(pos2(r.min.x + st.pad, y), name, color);
+        let marks = painter.layout_no_wrap(suffix, font.clone(), color);
+        let room = (r.width() - 2.0 * st.pad - marks.size().x).max(0.0);
+        let mut job = eframe::egui::text::LayoutJob::simple_singleline(
+            src.column_name(c).to_string(),
+            font,
+            color,
+        );
+        job.wrap = eframe::egui::text::TextWrapping::truncate_at_width(room);
+        let name = ui.fonts_mut(|f| f.layout_job(job));
+        let y = r.center().y - marks.size().y / 2.0;
+        let mx = (r.min.x + st.pad + name.size().x).min(r.max.x - st.pad - marks.size().x);
+        let p = painter.with_clip_rect(clip.shrink2(vec2(2.0, 0.0)));
+        p.galley(pos2(mx, y), marks, color);
+        p.galley(pos2(r.min.x + st.pad, y), name, color);
         painter.line_segment(
             [pos2(x1 - 0.5, r.min.y + 3.0), pos2(x1 - 0.5, r.max.y - 3.0)],
             sep,
@@ -734,7 +736,7 @@ pub fn show(
             let shift = ui.input(|i| i.modifiers.shift);
             resp.header_clicked = Some((c, shift));
         }
-        hr.context_menu(|ui| (cb.header_menu)(ui, c));
+        crate::widgets::context_menu(&hr, |ui| (cb.header_menu)(ui, c));
         handles.push((
             c,
             Rect::from_center_size(pos2(x1, r.center().y), vec2(8.0, st.header_h))
@@ -1046,9 +1048,10 @@ pub fn show(
     }
     // Column separators over the data rows (not across group headers, #17),
     // and the frozen edge.
-    // Below the last row the empty area keeps its lines.
+    // Below the last row the empty area keeps its lines; with no row at all
+    // a message is there.
     let end = body.min.y - offset + count as f32 * st.row_h;
-    if end < body.max.y {
+    if n > 0 && end < body.max.y {
         spans.push((end, body.max.y));
     }
     for (c, &(_, x1)) in xs.iter().enumerate() {
@@ -1139,7 +1142,10 @@ pub fn show(
     } else {
         visuals.widgets.inactive.bg_fill
     };
-    painter.rect_filled(thumb, 3.0, thumb_col);
+    // Nothing to scroll: no thumb.
+    if max_top > 0.0 {
+        painter.rect_filled(thumb, 3.0, thumb_col);
+    }
 
     // Horizontal scrollbar (#35): drag the thumb, click the track to page.
     if hbar_h > 0.0 {
@@ -1240,11 +1246,13 @@ pub fn show(
                 ui.set_max_width(600.0);
                 if let Some(f) = &full {
                     ui.label(RichText::new(f).font(st.font.clone()));
-                    ui.label(
-                        RichText::new("click … to see it in the detail pane")
-                            .small()
-                            .weak(),
-                    );
+                    if src.has_detail() {
+                        ui.label(
+                            RichText::new("click … to see it in the detail pane")
+                                .small()
+                                .weak(),
+                        );
+                    }
                 }
                 if let Some(t) = &tip {
                     if full.is_some() {
@@ -1301,7 +1309,7 @@ fn drop_slot(
 }
 
 fn context_menu(r: &Response, add: impl FnOnce(&mut Ui)) {
-    r.context_menu(add);
+    crate::widgets::context_menu(r, add);
 }
 
 fn frac(top: f64, max_top: f64) -> f32 {

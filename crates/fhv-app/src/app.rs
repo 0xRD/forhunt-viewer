@@ -7,12 +7,14 @@ use fhv_engine::filter::{Op, value_counts};
 use fhv_engine::sort::SortKey;
 use std::path::{Path, PathBuf};
 
+use crate::around;
 use crate::grid::{self, Callbacks, Style};
 use crate::session;
 use crate::settings::RowNumMode;
 use crate::settings::{Settings, dirs};
 use crate::tab::{ColFilter, DC_FIRST, DC_TAG, Tab};
 use crate::tz;
+use crate::widgets::{self, Dialog, Icon};
 
 /// Index caches and converted copies above this are evicted at start-up.
 const CACHE_MAX: u64 = 20 << 30;
@@ -35,6 +37,26 @@ const OPS: &[&str] = &[
     "<",
     "<=",
     "between",
+];
+
+/// Start page: what can be opened.
+const FORMATS: [(&str, &str); 7] = [
+    (
+        "CSV / TSV",
+        "timelines from forhunt, EvtxECmd, MFTECmd, Hayabusa, plaso…",
+    ),
+    (
+        "Event logs (.evtx)",
+        "parsed by forhunt, nothing to install",
+    ),
+    ("NTFS $MFT and $J", "file system timeline"),
+    ("Prefetch (.pf)", "programs run, one row per run time"),
+    (
+        "Registry hives",
+        "SYSTEM, SOFTWARE, SAM, NTUSER.DAT, Amcache.hve",
+    ),
+    ("Outlook (.ost, .pst)", "messages, attachments and contacts"),
+    ("Evidence folder", "all of the above found inside it"),
 ];
 
 fn make_op(name: &str, a: &str, b: &str) -> Op {
@@ -97,13 +119,51 @@ struct FilterEdit {
     value_search: String,
     /// Dictionary values with counts in the view (None until available).
     values: Option<Vec<(String, u64)>>,
-    /// Checked state per value.
+    /// Checked state per value, and whether it differs from the filter.
     checked: Vec<bool>,
+    touched: bool,
+    /// View the counts were taken in.
+    counted: u64,
+    order: ValueOrder,
     /// Indexes of values matching `value_search`, for `shown_for`.
     shown: Vec<usize>,
-    shown_for: Option<String>,
+    shown_for: Option<(String, ValueOrder)>,
+    /// The value field takes the focus once.
+    focus: bool,
     /// Where it was opened from (the window starts there).
     at: Option<egui::Pos2>,
+}
+
+/// Order of the filter editor's value list.
+#[derive(Clone, Copy, PartialEq)]
+enum ValueOrder {
+    Common,
+    Rare,
+    Name,
+}
+
+/// What waits for an answer because tagged rows would be lost (D-118).
+#[derive(Clone)]
+enum Leave {
+    Close(PathBuf),
+    Reopen(PathBuf, bool, u8),
+    Quit,
+}
+
+struct NoteEdit {
+    /// The file the row is in: the tab may change while the dialog is open.
+    path: PathBuf,
+    row: u32,
+    text: String,
+    focus: bool,
+}
+
+#[derive(Default)]
+struct GoTo {
+    text: String,
+    /// Why the last try found nothing.
+    error: Option<String>,
+    focused: bool,
 }
 
 struct ExportDlg {
@@ -123,17 +183,27 @@ struct AutoDetect {
 
 pub struct App {
     pub(crate) tabs: Vec<Tab>,
-    active: usize,
+    pub(crate) active: usize,
     pub(crate) settings: Settings,
-    tz: tz::Display,
+    pub(crate) tz: tz::Display,
     cache_dir: PathBuf,
+    /// Size of the index cache, read when Settings shows it.
+    cache_size: Option<u64>,
     error: Option<String>,
+    /// Problems that did not stop the work (forhunt, sessions).
+    warning: Option<String>,
+    leave: Option<Leave>,
+    /// "Quit without saving" was chosen.
+    quitting: bool,
     filter_edit: Option<FilterEdit>,
     pub(crate) datefmt: Option<crate::datefmt::DateFmtDlg>,
     pub(crate) columns_dlg: bool,
     export_dlg: Option<ExportDlg>,
-    goto: Option<String>,
-    note_edit: Option<(u32, String)>,
+    /// Search box, and the column being dragged, of the Columns dialog.
+    columns_search: String,
+    columns_drag: Option<usize>,
+    goto: Option<GoTo>,
+    note_edit: Option<NoteEdit>,
     evidence_dlg: Option<String>,
     /// Reopen with options: (tab path, first row is header, delimiter).
     reopen_dlg: Option<(PathBuf, bool, String)>,
@@ -147,7 +217,7 @@ pub struct App {
     html_clip: Option<arboard::Clipboard>,
     /// "with headers" in the Copy as menus.
     copy_as_headers: bool,
-    focus_search: bool,
+    pub(crate) focus_search: bool,
     pub(crate) style: Style,
     /// Fields of the row shown in the detail pane (read once per row, not
     /// per frame): (file, data row, raw values, displayed values).
@@ -169,6 +239,8 @@ pub struct App {
     pub(crate) rules: std::sync::Arc<Vec<crate::rules::Rule>>,
     /// Sigma rules (loaded once for every tab) and their download (D-101).
     pub(crate) sigma: crate::sigma::Library,
+    /// IOCs tabs: which is in front, lookups, keys.
+    pub(crate) iocs: crate::iocs_app::State,
     /// Hidden (env FHV_AUTO_DETECT, `=settings` also opens the rules
     /// settings): run detection on the first tab once it
     /// is ready and select its first detected row (screenshots, timing).
@@ -176,8 +248,6 @@ pub struct App {
     /// Hidden (env FHV_QUERY): query text typed into the first tab's bar,
     /// not applied (screenshots of the syntax colors).
     preset_query: Option<String>,
-    /// Settings opened for the rules: show their section (scrolled to, open).
-    pub(crate) sigma_scroll: bool,
 }
 
 impl App {
@@ -204,13 +274,20 @@ impl App {
             tabs: Vec::new(),
             active: 0,
             tz: tz::Display::new(&settings.tz),
+            iocs: crate::iocs_app::State::new(&settings.lookups),
             settings,
             cache_dir,
+            cache_size: None,
             error: None,
+            warning: None,
+            leave: None,
+            quitting: false,
             filter_edit: None,
             datefmt: None,
             columns_dlg: false,
             export_dlg: None,
+            columns_search: String::new(),
+            columns_drag: None,
             goto: None,
             note_edit: None,
             evidence_dlg: None,
@@ -239,7 +316,6 @@ impl App {
                 settings: v == "settings",
             }),
             preset_query: std::env::var("FHV_QUERY").ok(),
-            sigma_scroll: false,
             style: Style {
                 filter_h: 24.0,
                 ..Style::default()
@@ -285,14 +361,14 @@ impl App {
 
     fn open_table(&mut self, path: &Path) -> bool {
         if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
-            self.active = i;
+            (self.active, self.iocs.front) = (i, false);
             return true;
         }
         match Tab::open(path, &self.cache_dir) {
             Ok(mut t) => {
                 self.apply_prefs(&mut t);
                 self.tabs.push(t);
-                self.active = self.tabs.len() - 1;
+                (self.active, self.iocs.front) = (self.tabs.len() - 1, false);
                 true
             }
             Err(e) => {
@@ -343,7 +419,7 @@ impl App {
                         self.settings.save();
                     }
                     if !done.warnings.is_empty() {
-                        self.error = Some(format!(
+                        self.warning = Some(format!(
                             "forhunt warnings for {}:\n{}",
                             c.label,
                             done.warnings.join("\n")
@@ -408,14 +484,40 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        self.iocs_shortcuts(ctx);
         let cmd = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
         let cmd_shift = |k| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
         let query = ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::L)));
+        // Esc belongs to an open dialog or menu before anything else.
+        let esc_taken = widgets::dialog_open(ctx) || egui::Popup::is_any_open(ctx);
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::Comma))) {
+            self.appearance.settings_open = true;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::T))) {
+            self.tag_selection();
+        }
+        // Ctrl+Tab on every system (Cmd+Tab is macOS's own).
+        let tab = |m| KeyboardShortcut::new(m, Key::Tab);
+        if !self.tabs.is_empty() {
+            if ctx.input_mut(|i| i.consume_shortcut(&tab(Modifiers::CTRL | Modifiers::SHIFT))) {
+                self.cycle_tabs(true);
+            } else if ctx.input_mut(|i| i.consume_shortcut(&tab(Modifiers::CTRL))) {
+                self.cycle_tabs(false);
+            }
+        }
+        // Shift first: Ctrl+E would also match it.
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd_shift(around::KEY))) {
+            if let Some(t) = self.tab() {
+                around::back(t);
+            }
+        } else if ctx.input_mut(|i| i.consume_shortcut(&cmd(around::KEY))) {
+            self.around_selected(None);
+        }
         // Before Ctrl+D (detail pane), which it would also match.
         if ctx.input_mut(|i| i.consume_shortcut(&cmd_shift(Key::D))) {
             self.run_sigma();
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::D))) {
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::D))) && !self.iocs_front() {
             self.settings.detail_pane = !self.settings.detail_pane;
             self.settings.save();
         }
@@ -446,8 +548,8 @@ impl App {
         if find {
             self.focus_search = true;
         }
-        if goto {
-            self.goto = Some(String::new());
+        if goto && !self.tabs.is_empty() {
+            self.goto = Some(GoTo::default());
         }
         if copy_row && let Some(t) = self.tab() {
             copy_selected_row(ctx, t, false);
@@ -471,16 +573,55 @@ impl App {
             t.grid.selected = Some(p);
             grid::scroll_to(&mut t.grid, p);
         }
-        if esc && let Some(t) = self.tab() {
+        if esc
+            && !esc_taken
+            && let Some(t) = self.tab()
+        {
             t.cancel_job();
             t.sigma.cancel();
         }
     }
 
-    /// Opens Settings at the Detection rules section.
+    /// Opens Settings at the Detection rules page.
     pub(crate) fn open_rules_settings(&mut self) {
         self.appearance.settings_open = true;
-        self.sigma_scroll = true;
+        self.appearance.page = crate::appearance::Page::Rules;
+    }
+
+    /// The time of the active cell (or of its row) to look around.
+    fn selected_moment(&self) -> Result<around::Moment, String> {
+        let t = self.tab_ref().ok_or("open a file first")?;
+        if self.iocs_front() {
+            return Err(IOCS_IN_FRONT.into());
+        }
+        let row = t.grid.selected.and_then(|l| t.row_at(l));
+        around::moment(&t.engine, t.ready(), row, t.file_col(t.grid.selected_col))
+    }
+
+    /// Shows the events around the selected row (None: the usual width),
+    /// or says why it cannot.
+    fn around_selected(&mut self, minutes: Option<i64>) {
+        let m = self.selected_moment();
+        let Some(t) = self.tab() else { return };
+        match m {
+            Ok(m) => {
+                let w = minutes.unwrap_or(around::width(Some(t)));
+                around::enter(t, m, w);
+            }
+            Err(why) => t.status = Some(format!("No events around this time: {why}")),
+        }
+    }
+
+    /// Tags (or untags) the selected row; tags all the rows selected in
+    /// the gutter.
+    fn tag_selection(&mut self) {
+        let Some(t) = self.tab() else { return };
+        if t.grid.rows_active && !t.grid.rows.set.is_empty() {
+            let rows = t.grid.rows.set.ranges().to_vec();
+            t.tag_positions(&rows);
+        } else if let Some(r) = t.grid.selected.and_then(|p| t.row_at(p)) {
+            t.toggle_tag(r);
+        }
     }
 
     /// Runs the Sigma rules over the active tab (toolbar, menu, Ctrl+Shift+D).
@@ -492,6 +633,7 @@ impl App {
         let Some(t) = self.tabs.get_mut(self.active) else {
             return;
         };
+        self.iocs.front = false;
         match crate::sigma_ui::blocked(t, &self.sigma) {
             None => {
                 crate::sigma::start(t, set, generation);
@@ -608,271 +750,509 @@ impl App {
                 self.apply_prefs(&mut t);
                 self.tabs[i].cancel_job();
                 self.tabs[i] = t;
-                self.active = i;
+                (self.active, self.iocs.front) = (i, false);
             }
             Err(e) => self.error = Some(format!("{}: {e}", old.path.display())),
         }
     }
 
+    /// Closes a tab; asks first when its tags are in no saved session.
     fn close_tab(&mut self, i: usize) {
+        match self.tabs.get(i) {
+            Some(t) if t.unsaved_tags() => self.leave = Some(Leave::Close(t.path.clone())),
+            _ => self.drop_tab(i),
+        }
+    }
+
+    fn drop_tab(&mut self, i: usize) {
         if i < self.tabs.len() {
             self.tabs[i].cancel_job();
             self.tabs.remove(i);
+            // The tab that was in front stays in front.
+            self.iocs.front &= i != self.active;
+            if i < self.active {
+                self.active -= 1;
+            }
             self.active = self.active.min(self.tabs.len().saturating_sub(1));
         }
     }
 
+    /// Reopens a tab split another way; asks first when tags would go.
+    fn ask_reopen(&mut self, i: usize, header: bool, delim: u8) {
+        match self.tabs.get(i) {
+            Some(t) if t.unsaved_tags() => {
+                self.leave = Some(Leave::Reopen(t.path.clone(), header, delim))
+            }
+            _ => self.reopen_with(i, header, delim),
+        }
+    }
+
+    /// Closing the window with unsaved tags: stay, and ask.
+    fn guard_quit(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.quitting
+            && self.tabs.iter().any(Tab::unsaved_tags)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.leave = Some(Leave::Quit);
+        }
+    }
+
+    /// "Tagged rows not saved" (D-118).
+    fn leave_dialog(&mut self, ctx: &egui::Context) {
+        let Some(leave) = self.leave.clone() else {
+            return;
+        };
+        let at_risk: Vec<usize> = (0..self.tabs.len())
+            .filter(|&i| {
+                self.tabs[i].unsaved_tags()
+                    && match &leave {
+                        Leave::Quit => true,
+                        Leave::Close(p) | Leave::Reopen(p, ..) => self.tabs[i].path == *p,
+                    }
+            })
+            .collect();
+        let (mut save, mut go, mut cancel) = (None, false, false);
+        let open = Dialog::new("Tagged rows not saved", 460.0).show(ctx, |ui| {
+            ui.label(match leave {
+                Leave::Reopen(..) => {
+                    "Reading the file another way drops its tags and notes. A session keeps them:"
+                }
+                _ => "Tags and notes are kept only in a saved session:",
+            });
+            for &i in &at_risk {
+                let t = &self.tabs[i];
+                let notes = t.tags.values().filter(|n| !n.is_empty()).count();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t.title()).strong());
+                    let mut what = plural(t.tags.len() as u64, "tagged row");
+                    if notes > 0 {
+                        what += &format!(", {}", plural(notes as u64, "note"));
+                    }
+                    ui.label(RichText::new(what).weak());
+                    if ui.button("Save session…").clicked() {
+                        save = Some(i);
+                    }
+                });
+            }
+            ui.add_space(6.0);
+            widgets::right(ui, |ui| {
+                go = ui
+                    .button(match leave {
+                        Leave::Quit => "Quit without saving",
+                        Leave::Close(_) => "Close without saving",
+                        Leave::Reopen(..) => "Reopen without saving",
+                    })
+                    .clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        // Saved the last one: nothing holds the action back any more.
+        if let Some(i) = save {
+            go = self.save_session(i) && at_risk.len() == 1;
+        }
+        if go {
+            self.leave = None;
+            let at = |p: &PathBuf| self.tabs.iter().position(|t| t.path == *p);
+            match leave {
+                Leave::Close(p) => {
+                    if let Some(i) = at(&p) {
+                        self.drop_tab(i);
+                    }
+                }
+                Leave::Reopen(p, header, delim) => {
+                    if let Some(i) = at(&p) {
+                        self.reopen_with(i, header, delim);
+                    }
+                }
+                Leave::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        } else if !open || cancel || at_risk.is_empty() {
+            self.leave = None;
+        }
+    }
+
     fn menu(&mut self, ui: &mut Ui) {
-        egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
-                if ui.button("Open…   Ctrl+O").clicked() {
-                    ui.close();
-                    self.open_dialog();
-                }
-                if ui
-                    .button("Open evidence folder…")
-                    .on_hover_text("every .evtx / $MFT / $J / .pf / registry hive / .ost / .pst inside, parsed by forhunt into one timeline")
-                    .clicked()
-                {
-                    ui.close();
-                    self.open_folder_dialog();
-                }
-                if ui
-                    .add_enabled(!self.tabs.is_empty(), egui::Button::new("Reopen with options…"))
-                    .on_hover_text("first row is header on/off, delimiter")
-                    .clicked()
-                {
-                    ui.close();
-                    if let Some(t) = self.tabs.get(self.active) {
-                        let d = t.table.dialect;
-                        let delim = match d.delim {
-                            b'\t' => "tab".to_string(),
-                            c => (c as char).to_string(),
-                        };
-                        self.reopen_dlg = Some((t.path.clone(), d.header, delim));
-                    }
-                }
-                ui.menu_button("Open recent", |ui| {
-                    let recent = self.settings.recent.clone();
-                    if recent.is_empty() {
-                        ui.label("(none)");
-                    }
-                    for r in recent {
-                        if ui.button(r.display().to_string()).clicked() {
-                            ui.close();
-                            self.open(&r);
-                        }
-                    }
-                });
-                ui.separator();
-                let has = !self.tabs.is_empty();
-                if ui
-                    .add_enabled(has, egui::Button::new("Export rows…"))
-                    .clicked()
-                {
-                    ui.close();
-                    self.export_dlg = Some(ExportDlg {
-                        tagged: false,
-                        selection: false,
-                        jsonl: false,
-                    });
-                }
-                if ui
-                    .add_enabled(has, egui::Button::new("Save session…"))
-                    .clicked()
-                {
-                    ui.close();
-                    self.save_session();
-                }
-                if ui.button("Load session…").clicked() {
-                    ui.close();
-                    self.load_session();
-                }
-                ui.separator();
-                if ui
-                    .button("Settings…")
-                    .on_hover_text("theme, grid font and size, UI scale, copy format, grouping")
-                    .clicked()
-                {
-                    ui.close();
-                    self.appearance.settings_open = true;
-                }
-                ui.separator();
-                if ui
-                    .add_enabled(has, egui::Button::new("Close tab   Ctrl+W"))
-                    .clicked()
-                {
-                    ui.close();
-                    self.close_tab(self.active);
-                }
-                if ui.button("Quit").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
-            ui.menu_button("Edit", |ui| {
-                let def = self.settings.copy_format;
-                let mut hdr = self.copy_as_headers;
-                let pick = copy_menu(ui, def, &mut hdr);
-                self.copy_as_headers = hdr;
-                if let Some((fmt, headers)) = pick {
-                    self.copy_selection(ui.ctx(), fmt, headers);
-                }
-            });
-            ui.menu_button("View", |ui| {
-                ui.menu_button("Theme", |ui| {
-                    self.appearance.theme_picker(ui, &mut self.settings)
-                });
-                let key = ui
-                    .ctx()
-                    .format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::D));
-                if ui
-                    .checkbox(&mut self.settings.detail_pane, format!("Detail pane ({key})"))
-                    .changed()
-                {
-                    self.settings.save();
-                }
-                if let Some(t) = self.tabs.get_mut(self.active) {
-                    let label = match t.detected_col() {
-                        Some(c) => format!("Row numbers: file column {}", t.table.columns[c]),
-                        None => "Row numbers: viewer's #".to_string(),
-                    };
-                    ui.menu_button(label, |ui| {
-                        for (m, name, tip) in [
-                            (
-                                RowNumMode::Auto,
-                                "Auto",
-                                "hide # when the file has its own row-number column",
-                            ),
-                            (
-                                RowNumMode::Always,
-                                "Always show #",
-                                "the viewer's # (file position); Go to row uses it",
-                            ),
-                            (RowNumMode::Never, "Never show #", "no # column"),
-                        ] {
-                            if ui
-                                .selectable_label(t.rownum_mode == m, name)
-                                .on_hover_text(tip)
-                                .clicked()
-                            {
-                                ui.close();
-                                t.rownum_mode = m;
-                                t.sync_widths();
-                                let key = t.path.to_string_lossy().into_owned();
-                                if m == RowNumMode::Auto {
-                                    self.settings.row_num.remove(&key);
-                                } else {
-                                    self.settings.row_num.insert(key, m);
-                                }
-                                self.settings.save();
-                            }
-                        }
-                    });
-                }
-                if ui
-                    .button("Coloring rules…")
-                    .on_hover_text("color rows or cells that match conditions")
-                    .clicked()
-                {
-                    ui.close();
-                    self.rules_dlg.get_or_insert_with(Default::default);
-                }
-                if !self.settings.rule_sets.is_empty() {
-                    ui.menu_button("Rule set", |ui| {
-                        let names: Vec<String> = self.settings.rule_sets.keys().cloned().collect();
-                        for n in names {
-                            let on = self.settings.rule_set.as_ref() == Some(&n);
-                            if ui
-                                .radio(on, &n)
-                                .on_hover_text("use these coloring rules")
-                                .clicked()
-                            {
-                                self.settings.coloring_rules = self.settings.rule_sets[&n].clone();
-                                self.settings.rule_set = Some(n);
-                                self.rules_changed();
-                                ui.close();
-                            }
-                        }
-                    });
-                }
-                if ui.button("Columns…").clicked() {
-                    ui.close();
-                    self.columns_dlg = true;
-                }
-                if ui
-                    .button("Clear index cache")
-                    .on_hover_text(format!(
-                        "{} in {} (indexes and converted UTF-16 / Windows-1252 copies; rebuilt when needed)",
-                        fmt_bytes(crate::settings::cache_size(&self.cache_dir)),
-                        self.cache_dir.display()
-                    ))
-                    .clicked()
-                {
-                    ui.close();
-                    let freed = crate::settings::evict_cache(&self.cache_dir, 0);
-                    if let Some(t) = self.tabs.get_mut(self.active) {
-                        t.status = Some(format!("cleared {} of cache", fmt_bytes(freed)));
-                    }
-                }
-                ui.menu_button(format!("Time zone: {}", self.tz.name), |ui| {
-                    ui.label("Display only; the data is not changed.");
-                    for z in tz::COMMON {
-                        if ui.selectable_label(self.tz.name == *z, *z).clicked() {
-                            ui.close();
-                            self.settings.tz = z.to_string();
-                            self.tz = tz::Display::new(z);
-                            self.settings.save();
-                        }
-                    }
-                });
-            });
-            ui.menu_button("Detection", |ui| {
-                let blocked = self
-                    .tab_ref()
-                    .map_or(Some("open a file first"), |t| crate::sigma_ui::blocked(t, &self.sigma));
-                let r = ui
-                    .add_enabled(blocked.is_none(), egui::Button::new("Run Sigma detection").shortcut_text("Ctrl+Shift+D"));
-                let r = match blocked {
-                    Some(w) => r.on_disabled_hover_text(w),
-                    None => r,
-                };
-                if r.clicked() {
-                    ui.close();
-                    self.run_sigma();
-                }
-                let has = self.tab_ref().is_some_and(|t| t.sigma.result.is_some() || t.sigma.running());
-                if let Some(t) = self.tabs.get_mut(self.active) {
-                    let mut on = t.sigma.panel;
-                    if ui.add_enabled(has, egui::Checkbox::new(&mut on, "Detections panel")).changed() {
-                        t.sigma.panel = on;
-                    }
-                }
-                if ui.button("Detection rules…").on_hover_text("download rules, add your own (Settings)").clicked() {
-                    ui.close();
-                    self.open_rules_settings();
-                }
-            });
-            ui.menu_button("forhunt", |ui| {
-                if ui.button("Evidence path for commands…").clicked() {
-                    ui.close();
-                    self.evidence_dlg = Some(self.settings.evidence.clone());
-                }
-                let has_id = self.tab_ref().is_some_and(|t| forhunt_col(t).is_some());
-                if ui
-                    .add_enabled(has_id, egui::Button::new("Export tagged ForhuntIds…"))
-                    .on_disabled_hover_text("needs a ForhuntId column and tagged rows")
-                    .clicked()
-                {
-                    ui.close();
-                    self.export_forhunt_ids();
-                }
-            });
-            ui.menu_button("Help", |ui| {
-                if ui.button("Keyboard shortcuts").clicked() {
-                    ui.close();
+        widgets::menu_bar(ui, |ui| {
+            widgets::menu_button(ui, "File", |ui| self.file_menu(ui));
+            widgets::menu_button(ui, "Edit", |ui| self.edit_menu(ui));
+            widgets::menu_button(ui, "View", |ui| self.view_menu(ui));
+            widgets::menu_button(ui, "Detection", |ui| self.detection_menu(ui));
+            widgets::menu_button(ui, "forhunt", |ui| self.forhunt_menu(ui));
+            widgets::menu_button(ui, "Help", |ui| {
+                if widgets::item(ui, "Keyboard shortcuts") {
                     self.help = true;
                 }
             });
+        });
+    }
+
+    fn file_menu(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let key = |k| widgets::cmd(&ctx, k);
+        let has = !self.tabs.is_empty();
+        // With the IOCs tab in front, the file is out of sight: nothing
+        // here acts on it.
+        let file = has && !self.iocs_front();
+        if widgets::entry(ui, true, "Open…", &key(Key::O), "") {
+            self.open_dialog();
+        }
+        if widgets::entry(
+            ui,
+            true,
+            "Open evidence folder…",
+            "",
+            "every .evtx / $MFT / $J / .pf / registry hive / .ost / .pst inside, parsed by \
+             forhunt into one timeline",
+        ) {
+            self.open_folder_dialog();
+        }
+        let recent = self.settings.recent.clone();
+        ui.add_enabled_ui(!recent.is_empty(), |ui| {
+            widgets::menu_button(ui, "Open recent", |ui| {
+                for r in recent {
+                    let name = egui::Button::new(shorten(&file_label(&r), 64)).truncate();
+                    if ui
+                        .add(name)
+                        .on_hover_text(r.display().to_string())
+                        .clicked()
+                    {
+                        self.open(&r);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if widgets::entry(
+            ui,
+            file,
+            "Reopen with options…",
+            "",
+            if self.iocs_front() {
+                IOCS_IN_FRONT
+            } else {
+                "first row is header on/off, delimiter"
+            },
+        ) && let Some(t) = self.tabs.get(self.active)
+        {
+            let d = t.table.dialect;
+            let delim = match d.delim {
+                b'\t' => "tab".to_string(),
+                c => (c as char).to_string(),
+            };
+            self.reopen_dlg = Some((t.path.clone(), d.header, delim));
+        }
+        ui.separator();
+        if widgets::entry(ui, true, "Load session…", "", "") {
+            self.load_session();
+        }
+        if widgets::entry(
+            ui,
+            has,
+            "Save session…",
+            "",
+            "tags, notes, filters, sort and columns of this tab",
+        ) {
+            self.save_session(self.active);
+        }
+        let tip = if self.iocs_front() { IOCS_IN_FRONT } else { "" };
+        if widgets::entry(ui, file, "Export rows…", "", tip) {
+            self.open_export(false);
+        }
+        ui.separator();
+        if widgets::entry(
+            ui,
+            true,
+            "Settings…",
+            &key(Key::Comma),
+            "theme, grid font and size, UI scale, copy format, grouping, detection rules",
+        ) {
+            self.appearance.settings_open = true;
+        }
+        ui.separator();
+        if widgets::entry(ui, has, "Close tab", &key(Key::W), "") {
+            // The tab in front, as the shortcut does.
+            if self.iocs_front() {
+                self.close_iocs(self.active);
+            } else {
+                self.close_tab(self.active);
+            }
+        }
+        if widgets::entry(ui, true, "Quit", "", "") {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn edit_menu(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let key = |k| widgets::cmd(&ctx, k);
+        let has = !self.tabs.is_empty();
+        let file = has && !self.iocs_front();
+        let sel = file && self.tab_ref().is_some_and(|t| t.grid.selected.is_some());
+        if self.iocs_front() {
+            // What the shortcut copies in the IOCs tab.
+            let t = &mut self.tabs[self.active];
+            let some = !t.iocs.selected().is_empty();
+            if widgets::entry(ui, some, "Copy values", &key(Key::C), "") {
+                crate::iocs::copy(&ctx, t);
+            }
+        } else {
+            let mut headers = self.copy_as_headers;
+            let pick = copy_menu(ui, sel, self.settings.copy_format, &mut headers);
+            self.copy_as_headers = headers;
+            if let Some((fmt, headers)) = pick {
+                self.copy_selection(&ctx, fmt, headers);
+            }
+        }
+        ui.separator();
+        if widgets::entry(ui, sel, "Tag / untag selected rows", &key(Key::T), "") {
+            self.tag_selection();
+        }
+        ui.separator();
+        if widgets::entry(ui, has, "Search", &key(Key::F), "text in any column") {
+            self.focus_search = true;
+        }
+        if widgets::entry(
+            ui,
+            file,
+            "Query",
+            &key(Key::L),
+            "conditions joined by AND, OR, NOT",
+        ) && let Some(t) = self.tab()
+        {
+            t.query.focus = true;
+        }
+        if widgets::entry(ui, file, "Go to row…", &key(Key::G), "") {
+            self.goto = Some(GoTo::default());
+        }
+        let m = self.selected_moment();
+        let picked = match self.tab_ref() {
+            Some(t) => around::menu(ui, &m, &t.engine, &self.tz, around::width(Some(t))),
+            None => around::menu_off(ui, &m),
+        };
+        if picked.is_some() {
+            self.around_selected(picked);
+        }
+        let inside = file && self.tab_ref().is_some_and(|t| t.around.is_some());
+        let shortcut = widgets::keys(&ctx, Modifiers::COMMAND | Modifiers::SHIFT, around::KEY);
+        if widgets::entry(ui, inside, around::BACK, &shortcut, "")
+            && let Some(t) = self.tab()
+        {
+            around::back(t);
+        }
+    }
+
+    fn view_menu(&mut self, ui: &mut Ui) {
+        let file = !self.tabs.is_empty() && !self.iocs_front();
+        let key = widgets::cmd(ui.ctx(), Key::D);
+        let label = if self.settings.detail_pane {
+            "Hide detail pane"
+        } else {
+            "Show detail pane"
+        };
+        if widgets::entry(ui, file, label, &key, "") {
+            self.settings.detail_pane = !self.settings.detail_pane;
+            self.settings.save();
+        }
+        self.detections_check(ui);
+        ui.separator();
+        if widgets::entry(
+            ui,
+            file,
+            "Columns…",
+            "",
+            "show, hide and reorder the columns",
+        ) {
+            self.columns_dlg = true;
+        }
+        if file && let Some(t) = self.tabs.get_mut(self.active) {
+            if widgets::entry(
+                ui,
+                t.grid.frozen > 0,
+                "Unfreeze columns",
+                "",
+                "frozen columns stay at the left while the grid scrolls sideways \
+                 (right-click a column header > Freeze up to here)",
+            ) {
+                t.grid.frozen = 0;
+            }
+            let label = match t.detected_col() {
+                Some(c) => format!("Row numbers: file column {}", t.table.columns[c]),
+                None => "Row numbers: viewer's #".to_string(),
+            };
+            widgets::menu_button(ui, label, |ui| {
+                for (m, name, tip) in [
+                    (
+                        RowNumMode::Auto,
+                        "Auto",
+                        "hide # when the file has its own row-number column",
+                    ),
+                    (
+                        RowNumMode::Always,
+                        "Always show #",
+                        "the viewer's # (file position); Go to row uses it",
+                    ),
+                    (RowNumMode::Never, "Never show #", "no # column"),
+                ] {
+                    if ui
+                        .radio(t.rownum_mode == m, name)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        ui.close();
+                        t.rownum_mode = m;
+                        t.sync_widths();
+                        let key = t.path.to_string_lossy().into_owned();
+                        if m == RowNumMode::Auto {
+                            self.settings.row_num.remove(&key);
+                        } else {
+                            self.settings.row_num.insert(key, m);
+                        }
+                        self.settings.save();
+                    }
+                }
+            });
+        }
+        ui.separator();
+        if widgets::entry(
+            ui,
+            true,
+            "Coloring rules…",
+            "",
+            "color rows or cells that match conditions",
+        ) {
+            self.rules_dlg.get_or_insert_with(Default::default);
+        }
+        if !self.settings.rule_sets.is_empty() {
+            widgets::menu_button(ui, "Rule set", |ui| {
+                let names: Vec<String> = self.settings.rule_sets.keys().cloned().collect();
+                for n in names {
+                    let on = self.settings.rule_set.as_ref() == Some(&n);
+                    if ui
+                        .radio(on, &n)
+                        .on_hover_text("use these coloring rules")
+                        .clicked()
+                    {
+                        self.settings.coloring_rules = self.settings.rule_sets[&n].clone();
+                        self.settings.rule_set = Some(n);
+                        self.rules_changed();
+                        ui.close();
+                    }
+                }
+            });
+        }
+        ui.separator();
+        widgets::menu_button(ui, format!("Time zone: {}", self.tz.name), |ui| {
+            if let Some(z) = tz_entries(ui, &self.tz.name) {
+                self.set_tz(z);
+            }
+        });
+        widgets::menu_button(ui, "Theme", |ui| {
+            self.appearance.theme_picker(ui, &mut self.settings)
+        });
+    }
+
+    pub(crate) fn set_tz(&mut self, z: &str) {
+        self.settings.tz = z.to_string();
+        self.tz = tz::Display::new(z);
+        self.settings.save();
+    }
+
+    fn detections_check(&mut self, ui: &mut Ui) {
+        let has = self
+            .tab_ref()
+            .is_some_and(|t| t.sigma.result.is_some() || t.sigma.running());
+        let front = self.iocs_front();
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            let label = if t.sigma.panel && has {
+                "Hide detections panel"
+            } else {
+                "Show detections panel"
+            };
+            let tip = match (front, has) {
+                (true, _) => IOCS_IN_FRONT,
+                (_, false) => "run the detection first",
+                _ => "",
+            };
+            let has = has && !front;
+            if widgets::entry(ui, has, label, "", tip) {
+                t.sigma.panel = !t.sigma.panel;
+            }
+        }
+    }
+
+    fn detection_menu(&mut self, ui: &mut Ui) {
+        let blocked = self.tab_ref().map_or(Some("open a file first"), |t| {
+            crate::sigma_ui::blocked(t, &self.sigma)
+        });
+        let key = widgets::keys(ui.ctx(), Modifiers::COMMAND | Modifiers::SHIFT, Key::D);
+        if widgets::entry(
+            ui,
+            blocked.is_none(),
+            "Run Sigma detection",
+            &key,
+            blocked.unwrap_or(""),
+        ) {
+            self.run_sigma();
+        }
+        self.detections_check(ui);
+        ui.separator();
+        let ready = self.tab_ref().is_some_and(Tab::ready);
+        let tip = if ready {
+            "addresses, domains, URLs, hashes and e-mail addresses in the file, in a tab of their own"
+        } else {
+            "open a file first (a file being indexed: wait for its end)"
+        };
+        if widgets::entry(ui, ready, "List IOCs", "", tip) {
+            self.open_iocs();
+        }
+        ui.separator();
+        if widgets::entry(
+            ui,
+            true,
+            "Detection rules…",
+            "",
+            "download rules, add your own (Settings)",
+        ) {
+            self.open_rules_settings();
+        }
+    }
+
+    fn forhunt_menu(&mut self, ui: &mut Ui) {
+        if widgets::item(ui, "Evidence path for commands…") {
+            self.evidence_dlg = Some(self.settings.evidence.clone());
+        }
+        let has_id = self
+            .tab_ref()
+            .is_some_and(|t| forhunt_col(t).is_some() && !t.tags.is_empty());
+        if widgets::entry(
+            ui,
+            has_id,
+            "Export tagged ForhuntIds…",
+            "",
+            if has_id {
+                ""
+            } else {
+                "needs a ForhuntId column and tagged rows"
+            },
+        ) {
+            self.export_forhunt_ids();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn export_choice_for_test(&self) -> Option<(bool, bool)> {
+        self.export_dlg.as_ref().map(|d| (d.tagged, d.selection))
+    }
+
+    fn open_export(&mut self, selection: bool) {
+        self.export_dlg = Some(ExportDlg {
+            tagged: false,
+            selection,
+            jsonl: false,
         });
     }
 
@@ -887,26 +1267,45 @@ impl App {
 
     fn tabs_bar(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            let mut close = None;
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let front = self.iocs_front();
+            let (mut close, mut close_iocs, mut to_front) = (None, None, front);
             for (i, t) in self.tabs.iter().enumerate() {
-                let label = if t.loading() {
-                    format!("● {}", t.title())
-                } else {
-                    t.title()
-                };
-                if ui
-                    .selectable_label(i == self.active, label)
-                    .on_hover_text(t.shown_path())
-                    .clicked()
-                {
-                    self.active = i;
+                let (pick, x) = widgets::tab(
+                    ui,
+                    &t.title(),
+                    &t.shown_path(),
+                    i == self.active && !front,
+                    t.loading(),
+                );
+                if pick {
+                    (self.active, to_front) = (i, false);
                 }
-                if ui.small_button("×").on_hover_text("close").clicked() {
+                if x {
                     close = Some(i);
                 }
-                ui.separator();
+                if t.iocs.open {
+                    let (pick, x) = widgets::tab(
+                        ui,
+                        &format!("IOCs: {}", t.title()),
+                        &format!("IOCs found in {}", t.shown_path()),
+                        i == self.active && front,
+                        t.iocs.running(),
+                    );
+                    if pick {
+                        (self.active, to_front) = (i, true);
+                    }
+                    if x {
+                        close_iocs = Some(i);
+                    }
+                }
             }
-            if ui.button("+ Open").clicked() {
+            self.iocs.front = to_front;
+            if let Some(i) = close_iocs {
+                self.close_iocs(i);
+            }
+            let tip = format!("open files ({})", widgets::cmd(ui.ctx(), Key::O));
+            if widgets::icon_button(ui, Icon::Plus, "Open files", &tip).clicked() {
                 self.open_dialog();
             }
             if let Some(i) = close {
@@ -929,11 +1328,12 @@ impl App {
             return;
         };
         ui.horizontal(|ui| {
-            let lbl = ui.label("Search");
+            let lbl = widgets::field_name(ui, "Search");
+            let key = widgets::cmd(ui.ctx(), Key::F);
             let r = ui
                 .add(
                     egui::TextEdit::singleline(&mut t.search)
-                        .hint_text("any column (Ctrl+F)")
+                        .hint_text(format!("any column ({key})"))
                         .desired_width(260.0),
                 )
                 .labelled_by(lbl.id);
@@ -943,45 +1343,54 @@ impl App {
             if r.changed() && t.search_filter {
                 t.requery();
             }
-            let hits = t.hits_in_view;
             if !t.search.is_empty() {
-                ui.label(match hits {
-                    Some(h) => format!("{h} rows"),
+                // The count sits in the field: the controls after it stay
+                // where they are while it changes.
+                let text = match t.hits_in_view {
+                    Some(h) => plural(h, "row"),
                     None => "…".into(),
-                });
-                let has_time = t.table.column_index().is_some_and(|ci| {
-                    ci.cols
-                        .iter()
-                        .any(|c| matches!(c.kind, fhv_engine::columns::Kind::Time(_)))
-                });
-                if has_time && !t.tz_display().is_utc() {
-                    ui.label(
-                        RichText::new("time columns: UTC file values")
-                            .color(ui.visuals().warn_fg_color),
+                };
+                let font = egui::TextStyle::Small.resolve(ui.style());
+                let color = ui.visuals().weak_text_color();
+                let g = ui.painter().layout_no_wrap(text, font, color);
+                let used = ui
+                    .painter()
+                    .layout_no_wrap(
+                        t.search.clone(),
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        color,
                     )
-                    .on_hover_text(format!(
-                        "The search matches the values in the file (UTC), not the {} times shown",
-                        t.tz_display().name
-                    ));
+                    .size()
+                    .x;
+                if used + g.size().x + 24.0 < r.rect.width() {
+                    let at = egui::pos2(
+                        r.rect.max.x - g.size().x - 8.0,
+                        r.rect.center().y - g.size().y / 2.0,
+                    );
+                    ui.painter().galley(at, g, color);
+                }
+            }
+            for (icon, label, tip, forward) in [
+                (
+                    Icon::Up,
+                    "Previous match",
+                    "previous match (Shift+F3)",
+                    false,
+                ),
+                (Icon::Down, "Next match", "next match (F3)", true),
+            ] {
+                let hit = ui
+                    .add_enabled_ui(!t.search.is_empty() && t.hits_in_view != Some(0), |ui| {
+                        widgets::icon_button(ui, icon, label, tip).clicked()
+                    })
+                    .inner;
+                if hit && let Some(p) = t.find_hit(forward) {
+                    t.grid.selected = Some(p);
+                    grid::scroll_to(&mut t.grid, p);
                 }
             }
             if ui
-                .button("◀")
-                .on_hover_text("previous match (Shift+F3)")
-                .clicked()
-                && let Some(p) = t.find_hit(false)
-            {
-                t.grid.selected = Some(p);
-                grid::scroll_to(&mut t.grid, p);
-            }
-            if ui.button("▶").on_hover_text("next match (F3)").clicked()
-                && let Some(p) = t.find_hit(true)
-            {
-                t.grid.selected = Some(p);
-                grid::scroll_to(&mut t.grid, p);
-            }
-            if ui
-                .checkbox(&mut t.search_filter, "only matches")
+                .checkbox(&mut t.search_filter, "Only matches")
                 .on_hover_text(
                     "hide the rows that do not contain the search text (your choice is remembered)",
                 )
@@ -993,9 +1402,19 @@ impl App {
             }
             ui.separator();
             let ntags = t.tags.len();
+            let label = match ntags {
+                0 => "★ Tagged".to_string(),
+                n => format!("★ Tagged ({})", fmt_n(n as u64)),
+            };
+            let on = ntags > 0 || t.tagged_only;
             if ui
-                .toggle_value(&mut t.tagged_only, format!("★ tagged ({ntags})"))
+                .add_enabled_ui(on, |ui| ui.toggle_value(&mut t.tagged_only, label))
+                .inner
                 .on_hover_text("show tagged rows only")
+                .on_disabled_hover_text(format!(
+                    "no tagged row yet ({} tags the selected one)",
+                    widgets::cmd(ui.ctx(), Key::T)
+                ))
                 .changed()
             {
                 t.requery();
@@ -1005,7 +1424,7 @@ impl App {
                 && ui
                     .toggle_value(
                         &mut t.bad_only,
-                        RichText::new(format!("⚠ bad rows ({nbad})"))
+                        RichText::new(format!("⚠ Bad rows ({})", fmt_n(nbad)))
                             .color(ui.visuals().warn_fg_color),
                     )
                     .on_hover_text("rows with a wrong number of fields or a broken quote")
@@ -1017,55 +1436,23 @@ impl App {
             if crate::sigma_ui::toolbar(ui, t, &self.sigma) == Some(crate::sigma_ui::Action::Run) {
                 *sigma_run = true;
             }
-            ui.separator();
-            let any = t.filters.iter().any(ColFilter::is_active)
-                || t.query.residual.is_some()
-                || t.sigma.focus.is_some()
-                || t.sigma.col_filter_rows().is_some()
-                || t.tagged_only
-                || t.bad_only
-                || (t.search_filter && !t.search.is_empty());
-            if ui
-                .add_enabled(any, egui::Button::new("Clear filters"))
-                .clicked()
-            {
-                for f in &mut t.filters {
-                    *f = ColFilter::default();
-                }
-                crate::querybar::set_residual(t, None);
-                t.tagged_only = false;
-                t.bad_only = false;
-                t.sigma.set_focus(None);
-                t.sigma.clear_col_text();
-                // The search text is a filter too; the "only matches" box
-                // keeps the user's choice (D-040).
-                if t.search_filter {
-                    t.search.clear();
-                }
-                t.requery();
+            // Last in the line: it comes and goes while a search is typed.
+            let has_time = !t.search.is_empty()
+                && !t.tz_display().is_utc()
+                && t.table.column_index().is_some_and(|ci| {
+                    ci.cols
+                        .iter()
+                        .any(|c| matches!(c.kind, fhv_engine::columns::Kind::Time(_)))
+                });
+            if has_time {
+                ui.separator();
+                let text = RichText::new("Search uses UTC times").color(ui.visuals().warn_fg_color);
+                ui.add(egui::Label::new(text).truncate())
+                    .on_hover_text(format!(
+                        "The search matches the values in the file (UTC), not the {} times shown",
+                        t.tz_display().name
+                    ));
             }
-            if ui
-                .add_enabled(
-                    !t.sort.is_empty() || t.sigma_sort.is_some(),
-                    egui::Button::new("Clear sort"),
-                )
-                .clicked()
-            {
-                t.sort.clear();
-                t.sigma_sort = None;
-                t.requery();
-            }
-            ui.separator();
-            let tip = "number of columns pinned at the left while scrolling sideways \
-                       (also: right-click a column header > Freeze up to here)";
-            ui.label("Freeze").on_hover_text(tip);
-            let max = t.display_count();
-            ui.add(
-                egui::DragValue::new(&mut t.grid.frozen)
-                    .range(0..=max)
-                    .suffix(" cols"),
-            )
-            .on_hover_text(tip);
         });
         crate::querybar::ui(ui, t, &mut self.settings);
         // Filter chips. Clicking one inverts it (NOT), its x removes it.
@@ -1073,16 +1460,18 @@ impl App {
         let mut invert: Option<(usize, Option<usize>)> = None;
         let mut remove_query = false;
         let mut invert_query = false;
-        let has_chips = t.filters.iter().any(ColFilter::is_active)
-            || t.query.residual.is_some()
-            || t.sigma.focus.is_some()
-            || !t.sort.is_empty();
-        let mut sigma_chip = Chip::None;
+        let any = filtered(t);
+        let sorted = !t.sort.is_empty() || t.sigma_sort.is_some();
+        let (mut clear, mut clear_sort) = (false, false);
+        let (mut sigma_chip, mut ioc_chip) = (Chip::None, Chip::None);
+        let mut around_act = None;
         // Always one line (even empty) so the grid does not jump when the
         // first filter or sort appears.
         ui.horizontal_wrapped(|ui| {
-            if !has_chips {
-                ui.label(RichText::new("no filter, file order").weak());
+            if let Some(a) = &t.around {
+                around_act = around::marker(ui, t, &excluded_note(t, a.col));
+            } else if !any && !sorted {
+                ui.label(RichText::new("No filter, file order").weak());
             }
             {
                 for (c, f) in t.filters.iter().enumerate() {
@@ -1173,7 +1562,7 @@ impl App {
                     let negated = matches!(r, fhv_engine::Expr::Not(_));
                     match chip(
                         ui,
-                        format!("query: {}", t.query.residual_text),
+                        format!("Query: {}", t.query.residual_text),
                         "",
                         negated,
                         "terms of the applied query that no single column's filter can \
@@ -1194,7 +1583,30 @@ impl App {
                          Click: invert (rows without them), x: remove",
                     );
                 }
-                if !t.sort.is_empty() {
+                if let Some(f) = &t.iocs.focus {
+                    ioc_chip = chip(
+                        ui,
+                        format!("{}IOC: {}", if f.not { "not " } else { "" }, f.label),
+                        "",
+                        f.not,
+                        "rows that hold the IOCs picked in the IOCs tab. \
+                         Click: invert (rows without them), x: remove",
+                    );
+                }
+                if any {
+                    clear = ui
+                        .button("Clear filters")
+                        .on_hover_text(if t.around.is_some() {
+                            "remove the filters added in this view (the time window stays)"
+                        } else {
+                            "show every row again"
+                        })
+                        .clicked();
+                }
+                let by = if t.sort.is_empty() {
+                    t.sigma_sort
+                        .map(|desc| format!("Sigma level {}", if desc { "↓" } else { "↑" }))
+                } else {
                     let s: Vec<String> = t
                         .sort
                         .iter()
@@ -1206,18 +1618,35 @@ impl App {
                             )
                         })
                         .collect();
-                    ui.label(RichText::new(format!("sorted by {}", s.join(", "))).weak());
-                } else if let Some(desc) = t.sigma_sort {
-                    ui.label(
-                        RichText::new(format!(
-                            "sorted by Sigma level {}",
-                            if desc { "↓" } else { "↑" }
-                        ))
-                        .weak(),
-                    );
+                    Some(s.join(", "))
+                };
+                if let Some(by) = by {
+                    if any {
+                        ui.separator();
+                    }
+                    let text = RichText::new(format!("Sorted by {by}")).weak();
+                    ui.add(egui::Label::new(text).extend());
+                    clear_sort = widgets::icon_button(
+                        ui,
+                        Icon::Close,
+                        "Clear sort",
+                        "back to file order",
+                    )
+                    .clicked();
                 }
             }
         });
+        if let Some(a) = around_act {
+            around::apply(t, a);
+        }
+        if clear {
+            clear_filters(t);
+        }
+        if clear_sort {
+            t.sort.clear();
+            t.sigma_sort = None;
+            t.requery();
+        }
         match sigma_chip {
             Chip::Invert => {
                 t.sigma.focus_not = !t.sigma.focus_not;
@@ -1225,6 +1654,19 @@ impl App {
             }
             Chip::Remove => {
                 t.sigma.set_focus(None);
+                t.requery();
+            }
+            Chip::None => {}
+        }
+        match ioc_chip {
+            Chip::Invert => {
+                if let Some(f) = &mut t.iocs.focus {
+                    f.not = !f.not;
+                }
+                t.requery();
+            }
+            Chip::Remove => {
+                t.iocs.focus = None;
                 t.requery();
             }
             Chip::None => {}
@@ -1263,62 +1705,55 @@ impl App {
         self.conversions_ui(ui);
         let Some(t) = self.tabs.get_mut(self.active) else {
             if self.conversions.is_empty() {
-                ui.label(
-                    "Open a CSV, event logs (.evtx), prefetch (.pf), registry hives, Outlook mailboxes or an evidence folder: File > Open, drag and drop, or forhunt-viewer PATH",
-                );
+                ui.label(RichText::new("No file open").weak());
             }
             return;
         };
         let mut reparse = None;
+        let mut zone = None;
         ui.horizontal(|ui| {
-            let total = t.table.row_count();
-            ui.label(format!(
-                "showing {} of {} rows",
-                fmt_n(t.view.len()),
-                fmt_n(total)
-            ));
-            if let Some(ms) = t.last_ms {
-                ui.label(RichText::new(format!("({ms:.0} ms)")).weak());
-            }
-            if let Some(r) = t.grid.selected.and_then(|p| t.row_at(p)) {
-                let col = t.num_col().map(|c| t.table.columns[c].clone());
-                ui.separator();
-                ui.label(format!("row {}", t.row_number(r)))
-                    .on_hover_text(format!(
-                        "{}; file row {}",
-                        col.map_or("viewer's row number".to_string(), |c| format!("column {c}")),
-                        fmt_n(r as u64 + 1)
-                    ));
-            }
-            if let Some(sel) = crate::copyfmt::summary(t) {
-                ui.separator();
-                ui.label(sel).on_hover_text(
-                    "Ctrl+C copies this selection (the last one used: cells or rows)",
-                );
-            }
-            ui.separator();
-            if let Some((what, frac)) = t.progress_text() {
-                if frac >= 0.0 {
-                    ui.add(egui::ProgressBar::new(frac).desired_width(140.0).text(what));
-                } else {
-                    crate::appearance::spinner(ui);
-                    ui.label(what);
-                }
-                if (t.job.is_some() || t.loading()) && ui.small_button("cancel (Esc)").clicked() {
-                    t.cancel_job();
-                }
-                ui.separator();
-            }
-            if let Some(e) = &t.load_error {
-                ui.colored_label(ui.visuals().error_fg_color, format!("error: {e}"));
-            }
-            if let Some(s) = &t.status {
-                ui.label(s);
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // The right end first: what is left of it is cut, never drawn over.
+                // Right to left: the zone of the times shown is always at
+                // the same place, the edge of the window.
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let dot = |ui: &mut Ui| {
+                    ui.label(RichText::new("·").weak());
+                };
+                quiet_menu(
+                    ui,
+                    &self.tz.name,
+                    "time zone of the times shown (display only)",
+                    |ui| zone = tz_entries(ui, &self.tz.name),
+                );
+                dot(ui);
+                let d = t.table.dialect;
+                let cached = t
+                    .table
+                    .from_cache
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                ui.label(RichText::new(fmt_bytes(t.table.file_len)).weak())
+                    .on_hover_text(if cached {
+                        "size of the file; its index came from the cache"
+                    } else {
+                        "size of the file"
+                    });
+                dot(ui);
+                ui.label(RichText::new(if d.header { "header" } else { "no header" }).weak());
+                dot(ui);
+                // The delimiter, changed in place (#42). Evidence tabs are
+                // forhunt's own CSV: nothing to choose.
+                if t.inputs.is_empty() {
+                    reparse = delim_menu(ui, d.delim, &mut self.delim_custom);
+                } else {
+                    ui.label(RichText::new(delim_name(d.delim)).weak());
+                }
+                dot(ui);
+                ui.label(RichText::new(t.table.encoding.name()).weak());
                 if t.table.header_guessed {
+                    ui.separator();
                     ui.label(
-                        RichText::new("first row taken as header (a guess)")
+                        RichText::new("First row taken as header (a guess)")
                             .color(ui.visuals().warn_fg_color),
                     )
                     .on_hover_text(
@@ -1327,37 +1762,77 @@ impl App {
                              options… and untick \"First row is a header\".",
                     );
                 }
-                let d = t.table.dialect;
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.label(
-                    RichText::new(format!(
-                        " | {} | {}{}",
-                        if d.header { "header" } else { "no header" },
-                        fmt_bytes(t.table.file_len),
-                        if t.table
-                            .from_cache
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                        {
-                            " | cached index"
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    let total = t.table.row_count();
+                    let shown = t.view.len();
+                    // Until the first view is made, 0 rows would read as a result.
+                    ui.label(if !t.shown() && t.load_error.is_none() {
+                        "Opening…".into()
+                    } else if shown == total {
+                        plural(total, "row")
+                    } else {
+                        format!("{} of {}", fmt_n(shown), plural(total, "row"))
+                    });
+                    if let Some(ms) = t.last_ms {
+                        ui.label(RichText::new(format!("({ms:.0} ms)")).weak())
+                            .on_hover_text("time taken by the last filter or sort");
+                    }
+                    if let Some(r) = t.grid.selected.and_then(|p| t.row_at(p)) {
+                        let col = t.num_col().map(|c| t.table.columns[c].clone());
+                        ui.separator();
+                        ui.label(format!("Row {}", t.row_number(r)))
+                            .on_hover_text(format!(
+                                "{}; file row {}",
+                                col.map_or("viewer's row number".to_string(), |c| format!(
+                                    "column {c}"
+                                )),
+                                fmt_n(r as u64 + 1)
+                            ));
+                    }
+                    if let Some(sel) = crate::copyfmt::summary(t) {
+                        ui.separator();
+                        ui.add(egui::Label::new(sel).truncate())
+                            .on_hover_text(format!(
+                                "{} copies this selection (the last one used: cells or rows)",
+                                widgets::cmd(ui.ctx(), Key::C)
+                            ));
+                    }
+                    if let Some((what, frac)) = t.progress_text() {
+                        ui.separator();
+                        if frac >= 0.0 {
+                            ui.add(egui::ProgressBar::new(frac).desired_width(140.0).text(what));
                         } else {
-                            ""
+                            crate::appearance::spinner(ui);
+                            ui.label(what);
                         }
-                    ))
-                    .weak(),
-                );
-                // The delimiter, changed in place (#42). Evidence tabs are
-                // forhunt's own CSV: nothing to choose.
-                if t.inputs.is_empty() {
-                    reparse = delim_menu(ui, d.delim, &mut self.delim_custom);
-                } else {
-                    ui.label(RichText::new(delim_name(d.delim)).weak());
-                }
-                ui.label(RichText::new(format!("{} | ", t.table.encoding.name())).weak());
+                        if (t.job.is_some() || t.loading())
+                            && ui
+                                .small_button("Cancel")
+                                .on_hover_text("cancel (Esc)")
+                                .clicked()
+                        {
+                            t.cancel_job();
+                        }
+                    }
+                    if let Some(e) = &t.load_error {
+                        ui.separator();
+                        ui.colored_label(ui.visuals().error_fg_color, format!("Error: {e}"));
+                    }
+                    // The last message takes what is left.
+                    if let Some(s) = &t.status {
+                        ui.separator();
+                        ui.add(egui::Label::new(s).truncate()).on_hover_text(s);
+                    }
+                });
             });
         });
+        if let Some(z) = zone {
+            self.set_tz(z);
+        }
         if let Some(delim) = reparse {
             let header = self.tabs[self.active].table.dialect.header;
-            self.reopen_with(self.active, header, delim);
+            self.ask_reopen(self.active, header, delim);
         }
     }
 
@@ -1365,6 +1840,7 @@ impl App {
         // Esc with the pointer over the pane closes it, unless Esc is
         // needed to cancel a running operation.
         if ui.input(|i| i.key_pressed(Key::Escape))
+            && !widgets::dialog_open(ui.ctx())
             && ui.ui_contains_pointer()
             && self.tab_ref().is_none_or(|t| t.job.is_none())
         {
@@ -1376,7 +1852,19 @@ impl App {
             return;
         };
         let Some(row) = t.grid.selected.and_then(|p| t.row_at(p)) else {
-            ui.label(RichText::new("Select a row").weak());
+            let tip = format!("close the detail pane ({})", widgets::cmd(ui.ctx(), Key::D));
+            let close = widgets::right(ui, |ui| {
+                widgets::icon_button(ui, Icon::Close, "Close detail pane", &tip).clicked()
+            });
+            widgets::placeholder(
+                ui,
+                "No row selected",
+                "Click a row to read all its fields here.",
+            );
+            if close {
+                self.settings.detail_pane = false;
+                self.settings.save();
+            }
             return;
         };
         let cached = self
@@ -1419,28 +1907,33 @@ impl App {
                         ui.heading(format!("Row {}", row as u64 + 1));
                     }
                     let tagged = t.tags.contains_key(&row);
+                    let key = widgets::cmd(ui.ctx(), Key::T);
                     if ui
-                        .button(if tagged { "★ untag" } else { "☆ tag" })
+                        .button(if tagged { "★ Untag" } else { "☆ Tag" })
+                        .on_hover_text(format!("mark this row ({key})"))
                         .clicked()
                     {
                         t.toggle_tag(row);
                     }
-                    if tagged && ui.button("note…").clicked() {
-                        self.note_edit = Some((row, t.tags.get(&row).cloned().unwrap_or_default()));
+                    if ui
+                        .button("Note…")
+                        .on_hover_text("tag this row with a note")
+                        .clicked()
+                    {
+                        self.note_edit = Some(NoteEdit::new(t, row));
                     }
-                    if ui.button("copy row").clicked() {
+                    if ui
+                        .button("Copy row")
+                        .on_hover_text("all the fields, tab-separated")
+                        .clicked()
+                    {
                         ui.ctx().copy_text(row_tsv(t, fields));
                     }
                 },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                let r = ui.button("×");
-                r.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Button, true, "Close detail pane")
-                });
-                if r.on_hover_text("close the detail pane (Ctrl+D)").clicked() {
-                    close = true;
-                }
+                let tip = format!("close the detail pane ({})", widgets::cmd(ui.ctx(), Key::D));
+                close = widgets::icon_button(ui, Icon::Close, "Close detail pane", &tip).clicked();
             });
         });
         if close {
@@ -1448,9 +1941,21 @@ impl App {
             self.settings.save();
         }
         if let Some(note) = t.tags.get(&row).filter(|n| !n.is_empty()) {
-            ui.label(RichText::new(format!("note: {note}")).italics());
+            ui.label(RichText::new(format!("Note: {note}")).italics());
         }
         crate::sigma_ui::detail(ui, t, row);
+        let blank = fields.iter().filter(|v| v.trim().is_empty()).count();
+        if blank > 0
+            && ui
+                .checkbox(
+                    &mut self.settings.detail_hide_empty,
+                    format!("Hide empty fields ({blank})"),
+                )
+                .changed()
+        {
+            self.settings.save();
+        }
+        let hide_empty = self.settings.detail_hide_empty;
         let kinds = t.table.column_index();
         // The field of the active cell, or the one picked here (D-062).
         let at = (t.grid.selected, t.grid.selected_col);
@@ -1464,8 +1969,11 @@ impl App {
         let (dh, fh) = (th.detail_highlight, th.find_hit());
         // Ctrl+F matches in their own color, also over the highlighted
         // field's (#43).
-        let needle = t.search.clone();
+        let needle = t.find_text();
         let mut picked = None;
+        let mut filter_to: Option<(usize, bool)> = None;
+        let mut look_up = None;
+        let mut look_around = None;
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
@@ -1474,6 +1982,9 @@ impl App {
                     .striped(true)
                     .show(ui, |ui| {
                         for (i, v) in fields.iter().enumerate() {
+                            if hide_empty && v.trim().is_empty() {
+                                continue;
+                            }
                             let name = t
                                 .table
                                 .columns
@@ -1485,29 +1996,55 @@ impl App {
                             let name_color = if here {
                                 dh.fg.0
                             } else {
-                                ui.visuals().strong_text_color()
+                                ui.visuals().text_color()
                             };
                             let font = egui::TextStyle::Body.resolve(ui.style());
                             let name =
                                 find_job(&name, &needle, font, name_color, fh, f32::INFINITY);
+                            // On the first line of its value, however long.
                             let r = ui
-                                .add(egui::Label::new(name).sense(egui::Sense::click()))
-                                .on_hover_text("click: select this cell in the grid");
+                                .vertical(|ui| {
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::Label::new(name)
+                                            .extend()
+                                            .sense(egui::Sense::click()),
+                                    )
+                                })
+                                .inner
+                                .on_hover_text("click: select this cell in the grid; right click: filter, copy");
                             if r.clicked() {
                                 picked = Some(i);
                             }
-                            r.context_menu(|ui| {
-                                if ui.button("Copy value").clicked() {
-                                    ui.ctx().copy_text(v.clone());
-                                    ui.close();
+                            let mut menu = |ui: &mut Ui| {
+                                if i < t.table.columns.len() {
+                                    if widgets::item(ui, "Filter to this value") {
+                                        filter_to = Some((i, false));
+                                    }
+                                    if widgets::item(ui, "Exclude this value") {
+                                        filter_to = Some((i, true));
+                                    }
                                 }
-                            });
+                                let m = around::moment(&t.engine, t.ready(), Some(row), Some(i));
+                                let w = around::width(Some(t));
+                                if let Some(w) = around::menu(ui, &m, &t.engine, &self.tz, w) {
+                                    look_around = m.ok().map(|m| (m, w));
+                                }
+                                ui.separator();
+                                if widgets::item(ui, "Copy value") {
+                                    ui.ctx().copy_text(v.clone());
+                                }
+                                if widgets::item(ui, "Look up in IOCs") {
+                                    look_up = Some(i);
+                                }
+                            };
+                            widgets::context_menu(&r, &mut menu);
                             let vr = ui.vertical(|ui| {
                                 let mut text = shown_all[i].as_str();
                                 let color = if here {
                                     dh.fg.0
                                 } else {
-                                    ui.visuals().text_color()
+                                    ui.visuals().strong_text_color()
                                 };
                                 let mut layouter =
                                     |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
@@ -1520,11 +2057,17 @@ impl App {
                                     .font(egui::TextStyle::Monospace)
                                     .desired_rows(1)
                                     .desired_width(f32::INFINITY)
+                                    // Text to read, not a field to fill.
+                                    .frame(
+                                        egui::Frame::NONE
+                                            .inner_margin(egui::Margin::symmetric(2, 2)),
+                                    )
                                     .layouter(&mut layouter);
                                 if here {
                                     te = te.background_color(dh.bg.0).text_color(dh.fg.0);
                                 }
-                                ui.add(te);
+                                // The value is where the pointer is: same menu.
+                                widgets::context_menu(&ui.add(te), &mut menu);
                                 if kinds.is_some()
                                     && i < t.table.columns.len()
                                     && let fhv_engine::columns::Kind::Time(o) = t.kind(i)
@@ -1547,6 +2090,14 @@ impl App {
                         }
                     });
             });
+        if let Some((c, not)) = filter_to {
+            let v = fields[c].clone();
+            t.filters[c].filter_value(v, not);
+            t.requery();
+        }
+        if let Some((m, w)) = look_around {
+            around::enter(t, m, w);
+        }
         if let Some(f) = picked {
             match t.order.iter().position(|&c| c == f) {
                 Some(i) => {
@@ -1557,6 +2108,110 @@ impl App {
                 None => self.detail_pick = Some((at, f)),
             }
         }
+        if let Some(i) = look_up
+            && let Some(v) = self.detail.as_ref().and_then(|d| d.2.get(i).cloned())
+        {
+            self.iocs_of(i, &v);
+        }
+    }
+
+    /// Empty window: open something, recent files, what can be opened.
+    fn start_page(&mut self, ui: &mut Ui) {
+        let (mut files, mut folder, mut session) = (false, false, false);
+        let mut recent = None;
+        let key = widgets::cmd(ui.ctx(), Key::O);
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.set_max_width(720.0);
+                    ui.add_space((ui.ctx().content_rect().height() * 0.12).max(12.0));
+                    ui.label(
+                        RichText::new("Drop files or an evidence folder here")
+                            .size(20.0)
+                            .strong(),
+                    );
+                    ui.label(RichText::new("Files are opened read-only and never changed.").weak());
+                    ui.add_space(10.0);
+                    // Centered row of buttons: one cell as wide as they are.
+                    ui.horizontal(|ui| {
+                        let names = ["Open files…", "Open evidence folder…", "Load session…"];
+                        let w: f32 = names.iter().map(|n| widgets::button_width(ui, n)).sum();
+                        let w = w + 2.0 * ui.spacing().item_spacing.x;
+                        ui.add_space((ui.available_width() - w).max(0.0) / 2.0);
+                        files = ui
+                            .add(widgets::primary(ui, names[0]))
+                            .on_hover_text(&key)
+                            .clicked();
+                        folder = ui.button(names[1]).clicked();
+                        session = ui.button(names[2]).clicked();
+                    });
+                    ui.add_space(16.0);
+                });
+                ui.horizontal_top(|ui| {
+                    // About as wide as its text: centered like the buttons.
+                    let w = ui.available_width().min(540.0);
+                    ui.add_space((ui.available_width() - w) / 2.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(w);
+                        if !self.settings.recent.is_empty() {
+                            widgets::section(ui, "Recent");
+                            for p in self.settings.recent.iter().take(8) {
+                                let name = p.file_name().map_or_else(
+                                    || p.display().to_string(),
+                                    |n| n.to_string_lossy().into_owned(),
+                                );
+                                let dir = p
+                                    .parent()
+                                    .map(|d| d.display().to_string())
+                                    .unwrap_or_default();
+                                ui.horizontal(|ui| {
+                                    // A long name leaves room for its folder.
+                                    let short = shorten(&name, 48);
+                                    let tip = p.display().to_string();
+                                    if ui.link(short).on_hover_text(tip).clicked() {
+                                        recent = Some(p.clone());
+                                    }
+                                    ui.add(
+                                        egui::Label::new(RichText::new(dir).small().weak())
+                                            .truncate(),
+                                    );
+                                });
+                            }
+                            ui.add_space(8.0);
+                        }
+                        widgets::section(ui, "What it opens");
+                        egui::Grid::new("formats")
+                            .num_columns(2)
+                            .spacing([16.0, 5.0])
+                            .show(ui, |ui| {
+                                for (what, how) in FORMATS {
+                                    ui.label(what);
+                                    ui.label(RichText::new(how).weak());
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(6.0);
+                        widgets::hint(
+                            ui,
+                            "Evidence files opened together become one timeline, sorted by time. \
+                             CSV files each get a tab.",
+                        );
+                    });
+                });
+            });
+        if files {
+            self.open_dialog();
+        }
+        if folder {
+            self.open_folder_dialog();
+        }
+        if session {
+            self.load_session();
+        }
+        if let Some(p) = recent {
+            self.open(&p);
+        }
     }
 
     fn grid(&mut self, ui: &mut Ui) {
@@ -1564,55 +2219,7 @@ impl App {
         let tagged = theme.tagged.0;
         let evidence = self.settings.evidence.clone();
         let Some(t) = self.tabs.get_mut(self.active) else {
-            // Empty window: what can be opened, and how files combine.
-            ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() / 2.0 - 90.0).max(16.0));
-                ui.label(
-                    RichText::new("Drop files or a folder here, or File > Open (Ctrl+O)")
-                        .size(18.0)
-                        .weak(),
-                );
-                ui.add_space(14.0);
-                for (what, how) in [
-                    (
-                        "CSV / TSV",
-                        "timelines from forhunt, EvtxECmd, MFTECmd, Hayabusa, plaso...",
-                    ),
-                    (
-                        "Event logs (.evtx)",
-                        "parsed by forhunt, nothing to install",
-                    ),
-                    (
-                        "NTFS $MFT and $J",
-                        "file system timeline, parsed by forhunt",
-                    ),
-                    ("Prefetch (.pf)", "programs run, one row per run time"),
-                    (
-                        "Registry hives",
-                        "SYSTEM, SOFTWARE, SAM, NTUSER.DAT, Amcache.hve: autoruns, services, execution",
-                    ),
-                    (
-                        "Outlook mailboxes (.ost, .pst)",
-                        "messages, attachments and contacts",
-                    ),
-                    (
-                        "Evidence folder",
-                        "every .evtx / $MFT / $J / .pf / hive / mailbox inside it",
-                    ),
-                ] {
-                    ui.label(RichText::new(format!("{what}: {how}")).size(14.0).weak());
-                }
-                ui.add_space(14.0);
-                ui.label(
-                    RichText::new(
-                        "Evidence files dropped together are merged into one \
-                         timeline, sorted by time. CSV files open in their own tabs.",
-                    )
-                    .size(13.0)
-                    .italics()
-                    .weak(),
-                );
-            });
+            self.start_page(ui);
             return;
         };
         if let Some(e) = &t.load_error {
@@ -1624,7 +2231,7 @@ impl App {
         }
         t.sync_widths();
         let ready = t.ready();
-        let highlight = t.search.clone();
+        let highlight = t.find_text();
         // Filter row and menus need the tab mutably while the grid holds the
         // source; collect their actions and apply after.
         let mut quick_edits: Vec<(usize, String)> = Vec::new();
@@ -1647,6 +2254,7 @@ impl App {
         let file_col = |dc: usize| dc.checked_sub(DC_FIRST).and_then(|i| order.get(i).copied());
         let has_forhunt = forhunt_col(t).is_some();
         let dup_modes: Vec<_> = (0..t.table.columns.len()).map(|c| t.dupes.get(c)).collect();
+        let frozen = t.grid.frozen;
         let group_levels = t.groups.levels.clone();
         let group_lines = t.groups.lines.clone();
         let group_action: std::cell::Cell<Option<crate::groups::Action>> = Default::default();
@@ -1654,19 +2262,23 @@ impl App {
 
         let copy_default = self.settings.copy_format;
         let mut copy_as_headers = self.copy_as_headers;
+        let (engine, view, tz) = (t.engine.clone(), t.view.clone(), &self.tz);
+        let around_width = around::width(Some(t));
         let resp = {
             let mut filter_cell = |ui: &mut Ui, dc: usize, rect: egui::Rect| {
                 // Under the Sigma columns: a "contains" on their text (#44).
                 if let Some(i) = dc.checked_sub(sigma_base).filter(|&i| i < sigma_n) {
                     let mut q = sigma_text[i].clone();
+                    let field = filter_field(ui, rect);
                     let r = ui.put(
                         rect,
                         egui::TextEdit::singleline(&mut q)
                             .id_salt(("fhv-sigma-filter", i))
                             .hint_text("contains…")
-                            .margin(egui::vec2(4.0, 2.0))
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(5, 3)))
                             .interactive(ready),
                     );
+                    field(ui, r.has_focus());
                     let label = format!("filter {}", crate::sigma::COLUMNS[i]);
                     ui.ctx()
                         .accesskit_node_builder(r.id, |n| n.set_label(label));
@@ -1677,12 +2289,10 @@ impl App {
                 }
                 let Some(c) = file_col(dc) else { return };
                 let mut q = filters[c].quick.clone();
-                let bw = 18.0;
-                let te = egui::Rect::from_min_max(
-                    rect.min,
-                    egui::pos2(rect.max.x - bw - 2.0, rect.max.y),
-                );
                 let utc = utc_cols.get(c).copied().unwrap_or(false);
+                let (field, bw) = (filter_field(ui, rect), 19.0);
+                let te =
+                    egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x - bw, rect.max.y));
                 let r = ui.put(
                     te,
                     egui::TextEdit::singleline(&mut q)
@@ -1694,7 +2304,7 @@ impl App {
                         } else {
                             "contains…"
                         })
-                        .margin(egui::vec2(4.0, 2.0))
+                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(5, 3)))
                         .interactive(ready),
                 );
                 let r = if utc {
@@ -1708,89 +2318,127 @@ impl App {
                 let label = format!("filter {}", col_names[c]);
                 ui.ctx()
                     .accesskit_node_builder(r.id, |n| n.set_label(label));
+                field(ui, r.has_focus());
                 if r.changed() {
                     quick_edits.push((c, q));
                 }
                 let br =
-                    egui::Rect::from_min_max(egui::pos2(rect.max.x - bw, rect.min.y), rect.max);
-                let active = !filters[c].conds.is_empty();
-                let b = ui.put(
+                    egui::Rect::from_min_max(egui::pos2(rect.max.x - bw, rect.min.y), rect.max)
+                        .shrink(1.5);
+                // Lit for a value list too, not only for conditions.
+                let active = !filters[c].conds.is_empty() || filters[c].values.is_some();
+                if widgets::icon_button_at(
+                    ui,
                     br,
-                    egui::Button::new(if active { "▼" } else { "▾" })
-                        .small()
-                        .selected(active),
-                );
-                if b.on_hover_text("filter conditions and value list")
-                    .clicked()
+                    egui::Id::unique(("fhv-funnel", c)),
+                    Icon::Funnel,
+                    &format!("Conditions and values of {}", col_names[c]),
+                    "filter conditions and value list",
+                    active,
+                )
+                .clicked()
                 {
                     open_editor.set(Some(c));
                 }
             };
             let mut header_menu = |ui: &mut Ui, dc: usize| {
                 let Some(c) = file_col(dc) else {
-                    ui.label("(virtual column)");
+                    // ★, # and the Sigma columns: what applies to them.
+                    let level = dc == sigma_base + crate::sigma::COL_LEVEL && sigma_n > 0;
+                    let (name, up, down) = match dc {
+                        crate::tab::DC_NUM => ("Row number", "File order", "Reverse file order"),
+                        DC_TAG => ("Tagged rows", "", ""),
+                        _ if level => ("Sigma level", "Least severe first", "Most severe first"),
+                        _ => ("Sigma rules", "", ""),
+                    };
+                    widgets::menu_title(ui, name);
+                    for (label, desc) in [(up, false), (down, true)] {
+                        if !label.is_empty() && widgets::entry(ui, ready, label, "", "") {
+                            header_action = Some(if level {
+                                HeaderAction::SortSigma(desc)
+                            } else {
+                                HeaderAction::SortRows(desc)
+                            });
+                        }
+                    }
+                    if dc == DC_TAG && widgets::entry(ui, ready, "Show tagged rows only", "", "") {
+                        header_action = Some(HeaderAction::TaggedOnly);
+                    }
+                    ui.separator();
+                    if widgets::item(ui, "Freeze up to here") {
+                        header_action = Some(HeaderAction::Freeze(dc + 1));
+                    }
+                    if widgets::item(ui, "Columns…") {
+                        header_action = Some(HeaderAction::Columns);
+                    }
                     return;
                 };
-                ui.label(RichText::new(&col_names[c]).strong());
-                if ui.button("Sort ascending").clicked() {
+                widgets::menu_title(ui, &col_names[c]);
+                if widgets::entry(ui, ready, "Sort ascending", "", "") {
                     header_action = Some(HeaderAction::Sort(c, false));
-                    ui.close();
                 }
-                if ui.button("Sort descending").clicked() {
+                if widgets::entry(ui, ready, "Sort descending", "", "") {
                     header_action = Some(HeaderAction::Sort(c, true));
-                    ui.close();
                 }
-                if ui.button("Filter…").clicked() {
+                if widgets::item(ui, "Filter…") {
                     open_editor.set(Some(c));
-                    ui.close();
-                }
-                if ui.button("Hide column").clicked() {
-                    header_action = Some(HeaderAction::Hide(c));
-                    ui.close();
-                }
-                if ui.button("Freeze up to here").clicked() {
-                    header_action = Some(HeaderAction::Freeze(dc + 1));
-                    ui.close();
-                }
-                if ui
-                    .button("Auto-size column")
-                    .on_hover_text("fit the width to the widest sampled value")
-                    .clicked()
-                {
-                    header_action = Some(HeaderAction::AutoSize(c));
-                    ui.close();
-                }
-                if ui.button("Auto-size all columns").clicked() {
-                    header_action = Some(HeaderAction::AutoSizeAll);
-                    ui.close();
-                }
-                if ui.button("Copy column values (view)").clicked() {
-                    header_action = Some(HeaderAction::CopyColumn(c));
-                    ui.close();
-                }
-                if let Some((m, s)) = crate::dupes::menu(ui, dup_modes[c]) {
-                    header_action = Some(HeaderAction::Dupes(c, m, s));
                 }
                 if ready && let Some(a) = crate::groups::header_menu(ui, &group_levels, c) {
                     group_action.set(Some(a));
                 }
                 ui.separator();
-                match col_kinds[c] {
-                    fhv_engine::columns::Kind::Time(f) => {
-                        let text = RichText::new(format!("Dates: {}", f.describe())).weak();
-                        ui.label(if f.year_assumed() {
-                            text.color(ui.visuals().warn_fg_color)
-                        } else {
-                            text
-                        });
-                    }
-                    _ => {
-                        ui.label(RichText::new("Not read as dates").weak());
-                    }
+                if widgets::item(ui, "Hide column") {
+                    header_action = Some(HeaderAction::Hide(c));
                 }
-                if ui.button("Date format…").clicked() {
+                if widgets::item(ui, "Freeze up to here") {
+                    header_action = Some(HeaderAction::Freeze(dc + 1));
+                }
+                if frozen > 0 && widgets::item(ui, "Unfreeze columns") {
+                    header_action = Some(HeaderAction::Freeze(0));
+                }
+                if widgets::entry(
+                    ui,
+                    true,
+                    "Auto-size column",
+                    "",
+                    "fit the width to the widest value (double-click the column's edge)",
+                ) {
+                    header_action = Some(HeaderAction::AutoSize(c));
+                }
+                if widgets::item(ui, "Auto-size all columns") {
+                    header_action = Some(HeaderAction::AutoSizeAll);
+                }
+                if widgets::item(ui, "Columns…") {
+                    header_action = Some(HeaderAction::Columns);
+                }
+                ui.separator();
+                if let Some((m, s)) = crate::dupes::menu(ui, dup_modes[c]) {
+                    header_action = Some(HeaderAction::Dupes(c, m, s));
+                }
+                if widgets::entry(
+                    ui,
+                    ready,
+                    "Copy column values",
+                    "",
+                    "the values of this column in the rows of the view",
+                ) {
+                    header_action = Some(HeaderAction::CopyColumn(c));
+                }
+                let read_as = match col_kinds[c] {
+                    fhv_engine::columns::Kind::Time(f) => format!("read as {}", f.describe()),
+                    _ => "not read as dates".to_string(),
+                };
+                if widgets::entry(ui, true, "Date format…", "", &read_as) {
                     header_action = Some(HeaderAction::DateFormat(c));
-                    ui.close();
+                }
+                if let fhv_engine::columns::Kind::Time(f) = col_kinds[c]
+                    && f.year_assumed()
+                {
+                    ui.label(
+                        RichText::new(format!("Dates: {}", f.describe()))
+                            .small()
+                            .color(ui.visuals().warn_fg_color),
+                    );
                 }
             };
             let rows_mode = t.grid.rows_active && !t.grid.rows.set.is_empty();
@@ -1803,72 +2451,83 @@ impl App {
                     }
                     return;
                 }
-                if let Some((fmt, headers)) = copy_menu(ui, copy_default, &mut copy_as_headers) {
-                    cell_action = Some(CellAction::Copy(fmt, headers));
+                // What an analyst does most with a cell comes first.
+                if let Some(c) = file_col(dc) {
+                    widgets::menu_title(ui, &col_names[c]);
+                    if widgets::item(ui, "Filter to this value") {
+                        cell_action = Some(CellAction::FilterEq(row, c, false));
+                    }
+                    if widgets::item(ui, "Exclude this value") {
+                        cell_action = Some(CellAction::FilterEq(row, c, true));
+                    }
+                    if widgets::entry(
+                        ui,
+                        true,
+                        "Color rows like this…",
+                        "",
+                        "new coloring rule: this column equals this value",
+                    ) {
+                        cell_action = Some(CellAction::ColorLike(row, c));
+                    }
+                    let tip = "lists the addresses, domains, URLs and hashes of this cell";
+                    if widgets::entry(ui, true, "Look up in IOCs", "", tip) {
+                        cell_action = Some(CellAction::Iocs(row, c));
+                    }
                 }
-                if rows_mode && ui.button("Tag selected rows").clicked() {
-                    cell_action = Some(CellAction::TagSelected);
-                    ui.close();
-                }
-                if ui.button("Export selection…").clicked() {
-                    cell_action = Some(CellAction::ExportSelection);
-                    ui.close();
+                let data_row =
+                    crate::groups::pos_at(group_lines.as_deref(), row).and_then(|p| view.row_at(p));
+                let m = around::moment(&engine, ready, data_row, file_col(dc));
+                if let Some(w) = around::menu(ui, &m, &engine, tz, around_width) {
+                    cell_action = m.ok().map(|m| CellAction::Around(m, w));
                 }
                 ui.separator();
-                if ui.button("Copy row as JSON   Ctrl+Shift+C").clicked() {
+                if let Some((fmt, headers)) =
+                    copy_menu(ui, true, copy_default, &mut copy_as_headers)
+                {
+                    cell_action = Some(CellAction::Copy(fmt, headers));
+                }
+                let (mods, key) = (Modifiers::COMMAND | Modifiers::SHIFT, Key::C);
+                let shortcut = widgets::keys(ui.ctx(), mods, key);
+                if widgets::entry(ui, true, "Copy row as JSON", &shortcut, "") {
                     cell_action = Some(CellAction::CopyRow(row, false));
-                    ui.close();
                 }
-                if ui
-                    .button("Copy row (tab-separated)")
-                    .on_hover_text("one line, for pasting into a spreadsheet")
-                    .clicked()
-                {
+                if widgets::entry(
+                    ui,
+                    true,
+                    "Copy row (tab-separated)",
+                    "",
+                    "one line, for pasting into a spreadsheet",
+                ) {
                     cell_action = Some(CellAction::CopyRow(row, true));
-                    ui.close();
                 }
-                if ui.button("Tag / untag").clicked() {
-                    cell_action = Some(CellAction::Tag(row));
-                    ui.close();
-                }
-                if ui.button("Tag note…").clicked() {
-                    cell_action = Some(CellAction::Note(row));
-                    ui.close();
-                }
-                if let Some(c) = file_col(dc) {
-                    if ui
-                        .button(format!("Filter {} = this value", col_names[c]))
-                        .clicked()
-                    {
-                        cell_action = Some(CellAction::FilterEq(row, c, false));
-                        ui.close();
-                    }
-                    if ui
-                        .button(format!("Filter {} ≠ this value", col_names[c]))
-                        .clicked()
-                    {
-                        cell_action = Some(CellAction::FilterEq(row, c, true));
-                        ui.close();
-                    }
-                }
-                if let Some(c) = file_col(dc)
-                    && ui
-                        .button("Color rows like this…")
-                        .on_hover_text("new coloring rule: this column equals this value")
-                        .clicked()
+                if has_forhunt
+                    && widgets::entry(
+                        ui,
+                        true,
+                        "Copy `forhunt show` command",
+                        "",
+                        "prints this event from the evidence in a terminal",
+                    )
                 {
-                    cell_action = Some(CellAction::ColorLike(row, c));
-                    ui.close();
+                    cell_action = Some(CellAction::ForhuntShow(row));
                 }
-                if has_forhunt {
-                    ui.separator();
-                    if ui.button("Copy `forhunt show` command").clicked() {
-                        cell_action = Some(CellAction::ForhuntShow(row));
-                        ui.close();
+                ui.separator();
+                let shortcut = widgets::cmd(ui.ctx(), Key::T);
+                if rows_mode {
+                    if widgets::entry(ui, true, "Tag selected rows", &shortcut, "") {
+                        cell_action = Some(CellAction::TagSelected);
                     }
+                } else if widgets::entry(ui, true, "Tag / untag row", &shortcut, "") {
+                    cell_action = Some(CellAction::Tag(row));
+                }
+                if widgets::entry(ui, true, "Note…", "", "tag this row with a note") {
+                    cell_action = Some(CellAction::Note(row));
+                }
+                ui.separator();
+                if widgets::item(ui, "Export selection…") {
+                    cell_action = Some(CellAction::ExportSelection);
                 }
             };
-            let tz = &self.tz;
             // The grid state lives in the tab, which the source borrows.
             let mut gs = std::mem::take(&mut t.grid);
             let mut src = t.source(tz, tagged, self.settings.sigma.tint_level);
@@ -1889,6 +2548,25 @@ impl App {
             r
         };
         t.store_widths();
+        if t.view.is_empty() && t.shown() && t.job.is_none() {
+            let body = t.grid.body;
+            let mut clear = false;
+            ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                if t.table.row_count() == 0 {
+                    widgets::placeholder(ui, "No rows", "The file has column names only.");
+                } else {
+                    widgets::placeholder(ui, "No row matches the filters", "");
+                    let label = match t.around {
+                        Some(_) => "Clear the filters added here",
+                        None => "Show all rows",
+                    };
+                    ui.vertical_centered(|ui| clear = ui.button(label).clicked());
+                }
+            });
+            if clear {
+                clear_filters(t);
+            }
+        }
         for (c, q) in quick_edits {
             t.filters[c].quick = q;
             t.requery();
@@ -1992,6 +2670,20 @@ impl App {
                     crate::autosize::run(ui, t, &self.style, &all)
                 }
                 HeaderAction::Freeze(n) => t.grid.frozen = n,
+                HeaderAction::SortRows(desc) => {
+                    t.sort = vec![SortKey::row(desc)];
+                    t.requery();
+                }
+                HeaderAction::SortSigma(desc) => {
+                    t.sort.clear();
+                    t.sigma_sort = Some(desc);
+                    t.requery();
+                }
+                HeaderAction::TaggedOnly => {
+                    t.tagged_only = true;
+                    t.requery();
+                }
+                HeaderAction::Columns => self.columns_dlg = true,
                 HeaderAction::CopyColumn(c) => t.start_copy_column(c),
                 HeaderAction::DateFormat(c) => open_datefmt = Some(c),
                 HeaderAction::Dupes(c, m, s) => {
@@ -2001,8 +2693,10 @@ impl App {
             }
         }
         self.copy_as_headers = copy_as_headers;
+        let mut look_up = None;
         if let Some(a) = cell_action {
             match a {
+                CellAction::Around(m, minutes) => around::enter(t, m, minutes),
                 CellAction::Copy(fmt, headers) => {
                     let look = Self::look(&self.settings, ui.ctx());
                     let (def, delim) = (self.settings.copy_format, self.settings.copy_csv_delim);
@@ -2032,8 +2726,8 @@ impl App {
                 }
                 CellAction::Note(row) => {
                     if let Some(r) = t.row_at(row) {
-                        t.tags.entry(r).or_default();
-                        self.note_edit = Some((r, t.tags.get(&r).cloned().unwrap_or_default()));
+                        // Cancel leaves the row as it was: tagged on Save.
+                        self.note_edit = Some(NoteEdit::new(t, r));
                     }
                 }
                 CellAction::FilterEq(row, c, neg) => {
@@ -2060,12 +2754,19 @@ impl App {
                         self.rules_dlg = Some(crate::rules::Editor::with_draft(when));
                     }
                 }
+                CellAction::Iocs(row, c) => {
+                    if let Some(r) = t.row_at(row)
+                        && let Ok(f) = t.table.row_fields(r as u64)
+                    {
+                        look_up = f.get(c).map(|v| (c, v.clone()));
+                    }
+                }
                 CellAction::ForhuntShow(row) => {
                     if let Some(r) = t.row_at(row) {
                         match forhunt_show_command(t, r, &evidence) {
                             Some(Ok(cmd)) => {
                                 ui.ctx().copy_text(cmd);
-                                t.status = Some("copied forhunt command".into());
+                                t.status = Some("Copied forhunt command".into());
                             }
                             Some(Err(e)) => t.status = Some(e),
                             None => {}
@@ -2073,6 +2774,9 @@ impl App {
                     }
                 }
             }
+        }
+        if let Some((c, v)) = look_up {
+            self.iocs_of(c, &v);
         }
         if let Some(c) = open_editor.get() {
             self.open_filter_editor(c);
@@ -2104,18 +2808,32 @@ impl App {
     }
 
     pub(crate) fn open_filter_editor(&mut self, c: usize) {
-        let Some(t) = self.tab() else { return };
+        let Some(t) = self.tab_ref() else { return };
         let path = t.path.clone();
+        // Typed text and ticks survive a second click on the same funnel.
+        if self
+            .filter_edit
+            .as_ref()
+            .is_some_and(|f| f.path == path && f.col == c)
+        {
+            return;
+        }
+        // On a time column the question is a period.
+        let time = t.ready() && matches!(t.kind(c), fhv_engine::columns::Kind::Time(_));
         self.filter_edit = Some(FilterEdit {
             path,
             col: c,
-            op: "contains".into(),
+            op: if time { "between" } else { "contains" }.into(),
             a: String::new(),
             b: String::new(),
             list: String::new(),
             value_search: String::new(),
             values: None,
             checked: Vec::new(),
+            touched: false,
+            counted: 0,
+            order: ValueOrder::Common,
+            focus: true,
             shown: Vec::new(),
             shown_for: None,
             at: None,
@@ -2137,170 +2855,59 @@ impl App {
             self.filter_edit = None;
             return;
         }
-        // Value list: built once the column index exists (it may not when
-        // the editor is opened during indexing), counts within the view.
-        if fe.values.is_none()
+        // Value list, once the column index exists (it may not when the
+        // editor is opened during indexing). Counts are those of the view,
+        // taken again when it changes; ticks not applied yet are kept.
+        if (fe.values.is_none() || fe.counted != t.view_gen())
             && t.ready()
+            && t.job.is_none()
             && let Some(ci) = t.table.column_index()
         {
-            if let Some(v) = value_counts(&ci, c, Some(&t.view.rows)) {
+            let v = value_counts(&ci, c, Some(&t.view.rows)).unwrap_or_default();
+            if !fe.touched {
                 let f = &t.filters[c];
                 fe.checked = v.iter().map(|(val, _)| f.keeps_value(val)).collect();
-                fe.values = Some(v);
-            } else {
-                fe.values = Some(Vec::new());
             }
+            fe.values = Some(v);
+            fe.counted = t.view_gen();
+            fe.shown_for = None;
         }
         if fe.at.is_none() {
-            fe.at = ctx.pointer_latest_pos().or(Some(egui::pos2(200.0, 150.0)));
+            fe.at = ctx
+                .pointer_latest_pos()
+                .map(|p| p + egui::vec2(-24.0, 14.0))
+                .or(Some(egui::pos2(200.0, 150.0)));
         }
         let tz_note = (!self.tz.is_utc()).then(|| self.tz.name.clone());
-        let mut open = true;
         let mut changed = false;
-        egui::Window::new(format!("Filter: {}", t.table.columns[c]))
+        let title = format!("Filter: {}", t.table.columns[c]);
+        let open = Dialog::new(&title, 400.0)
             .id(egui::Id::unique(("filter-edit", c)))
-            .default_pos(fe.at.unwrap_or_default())
-            .open(&mut open)
-            .default_width(400.0)
+            .at(fe.at)
             .show(ctx, |ui| {
+                ui.set_width(400.0);
                 let f = &mut t.filters[c];
-                if let Some(op) = &f.values {
-                    let mut del = false;
-                    ui.horizontal(|ui| {
-                        ui.label(format!("values {}", op_text(op)));
-                        del = ui.small_button("×").clicked();
-                    });
-                    if del {
-                        f.values = None;
-                        fe.values = None;
-                        changed = true;
-                    }
-                }
-                if !f.conds.is_empty() {
-                    let mut del = None;
-                    for (i, op) in f.conds.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(op_text(op));
-                            if ui.small_button("×").clicked() {
-                                del = Some(i);
-                            }
-                        });
-                    }
-                    if let Some(i) = del {
-                        f.conds.remove(i);
-                        changed = true;
-                    }
-                    ui.horizontal(|ui| {
-                        changed |= ui.radio_value(&mut f.any, false, "match all").changed();
-                        changed |= ui.radio_value(&mut f.any, true, "match any").changed();
-                    });
-                    ui.separator();
-                }
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("op")
-                        .selected_text(fe.op.clone())
-                        .show_ui(ui, |ui| {
-                            for o in OPS {
-                                ui.selectable_value(&mut fe.op, o.to_string(), *o);
-                            }
-                        });
-                    let list_op = matches!(fe.op.as_str(), "in list" | "not in list");
-                    if !list_op && !matches!(fe.op.as_str(), "is blank" | "is not blank") {
-                        ui.add(egui::TextEdit::singleline(&mut fe.a).desired_width(150.0));
-                    }
-                    if fe.op == "between" {
-                        ui.label("and");
-                        ui.add(egui::TextEdit::singleline(&mut fe.b).desired_width(150.0));
-                    }
-                    if ui.button("Add").clicked() {
-                        let op = if list_op {
-                            let vals: Vec<String> = fe
-                                .list
-                                .lines()
-                                .map(|l| l.trim().to_string())
-                                .filter(|l| !l.is_empty())
-                                .collect();
-                            if fe.op == "in list" { Op::In(vals) } else { Op::NotIn(vals) }
-                        } else {
-                            make_op(&fe.op, &fe.a, &fe.b)
-                        };
-                        f.conds.push(op);
-                        fe.a.clear();
-                        fe.b.clear();
-                        fe.list.clear();
-                        changed = true;
-                    }
-                });
-                if matches!(fe.op.as_str(), "in list" | "not in list") {
-                    ui.label(RichText::new("One value per line (paste a list):").small());
-                    ui.add(egui::TextEdit::multiline(&mut fe.list).desired_rows(4).desired_width(f32::INFINITY));
-                }
-                changed |= ui.checkbox(&mut f.case_sensitive, "case sensitive").changed();
+                changed |= filter_conditions(ui, f, fe);
+                changed |= filter_add(ui, f, fe);
                 let mut hint = String::from(
-                    "Dates: 2024-03-11 10:00:00, ISO 8601 or the column's own format; <= and between include the whole day / minute / second written. Numbers compare numerically.",
+                    "Dates: 2024-03-11 10:00:00, ISO 8601 or the column's own format; <= and \
+                     between include the whole day / minute / second written. Numbers compare \
+                     numerically.",
                 );
                 if let Some(z) = &tz_note {
                     hint.push_str(&format!(
-                        " Times without an offset (>, <, between) are read in {z}, like the times shown. Text operators (contains, equals, regex, lists) match the UTC values in the file."
+                        " Times without an offset (>, <, between) are read in {z}, like the \
+                         times shown. Text operators (contains, equals, regex, lists) match the \
+                         UTC values in the file."
                     ));
                 }
-                ui.label(RichText::new(hint).weak().small());
-                match &fe.values {
-                    Some(values) if !values.is_empty() => {
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label(format!("Values ({}, counts in view)", values.len()));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut fe.value_search)
-                                    .hint_text("search values")
-                                    .desired_width(140.0),
-                            );
-                        });
-                        if fe.shown_for.as_deref() != Some(fe.value_search.as_str()) {
-                            let needle = fe.value_search.to_lowercase();
-                            fe.shown = (0..values.len())
-                                .filter(|&i| needle.is_empty() || values[i].0.to_lowercase().contains(&needle))
-                                .collect();
-                            fe.shown_for = Some(fe.value_search.clone());
-                        }
-                        ui.horizontal(|ui| {
-                            if ui.small_button("all").clicked() {
-                                for &i in &fe.shown {
-                                    fe.checked[i] = true;
-                                }
-                            }
-                            if ui.small_button("none").clicked() {
-                                for &i in &fe.shown {
-                                    fe.checked[i] = false;
-                                }
-                            }
-                        });
-                        // Only the visible part of the list is laid out.
-                        let row_h = ui.spacing().interact_size.y;
-                        egui::ScrollArea::vertical().max_height(260.0).show_rows(ui, row_h, fe.shown.len(), |ui, range| {
-                            for &i in &fe.shown[range] {
-                                let (v, n) = &values[i];
-                                let label = if v.is_empty() {
-                                    "(blank)".to_string()
-                                } else {
-                                    grid::display_text(v).into_owned()
-                                };
-                                ui.checkbox(&mut fe.checked[i], format!("{label}   ({})", fmt_n(*n)));
-                            }
-                        });
-                        if ui.button("Apply value selection").clicked() {
-                            // Exact values: the shorter list selects the same rows.
-                            f.set_values(values.iter().zip(&fe.checked).map(|(v, c)| (v.0.as_str(), *c)));
-                            changed = true;
-                        }
-                    }
-                    Some(_) => {
-                        ui.label(RichText::new("No value list: too many distinct values.").weak().small());
-                    }
-                    None => {
-                        ui.label(RichText::new("Value list available once indexing finishes.").weak().small());
-                    }
+                if matches!(fe.op.as_str(), ">" | ">=" | "<" | "<=" | "between")
+                    || tz_note.is_some()
+                {
+                    widgets::hint(ui, hint);
                 }
+                ui.separator();
+                changed |= filter_values(ui, f, fe);
             });
         if changed {
             t.requery();
@@ -2318,51 +2925,132 @@ impl App {
             self.columns_dlg = false;
             return;
         };
-        let mut open = true;
-        egui::Window::new("Columns")
-            .open(&mut open)
-            .default_height(500.0)
-            .show(ctx, |ui| {
-                ui.label(RichText::new("Checked columns are shown; drag ↕ to reorder.").weak());
-                ui.horizontal(|ui| {
-                    if ui.button("Show all").clicked() {
-                        for c in 0..t.table.columns.len() {
+        let (search, drag) = (&mut self.columns_search, &mut self.columns_drag);
+        let open = Dialog::new("Columns", 360.0).height(520.0).show(ctx, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(search)
+                    .hint_text("find a column")
+                    .desired_width(f32::INFINITY),
+            );
+            let hidden: Vec<usize> = (0..t.table.columns.len())
+                .filter(|c| !t.order.contains(c))
+                .collect();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!hidden.is_empty(), egui::Button::new("Show all"))
+                    .clicked()
+                {
+                    for c in 0..t.table.columns.len() {
+                        if !t.group_hidden.contains_key(&c) {
                             crate::colorder::show(&mut t.order, &mut t.hidden_after, c);
                         }
                     }
-                    if ui.button("Reset order").clicked() {
-                        t.order = (0..t.table.columns.len()).collect();
-                    }
-                });
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    // Visible columns in order (draggable), then hidden ones.
+                }
+                if ui
+                    .add_enabled(!t.order.is_sorted(), egui::Button::new("Reset order"))
+                    .on_hover_text("back to the order of the file; hidden columns stay hidden")
+                    .clicked()
+                {
+                    t.order.sort_unstable();
+                }
+                ui.label(
+                    RichText::new(match hidden.len() {
+                        0 => plural(t.order.len() as u64, "column"),
+                        n => format!("{} shown, {n} hidden", t.order.len()),
+                    })
+                    .weak(),
+                );
+            });
+            ui.separator();
+            let needle = search.trim().to_lowercase();
+            let found = |name: &str| needle.is_empty() || name.to_lowercase().contains(&needle);
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    // Visible columns in order, then the hidden ones.
                     let mut moved: Option<(usize, usize)> = None;
                     let mut hide: Option<usize> = None;
+                    let n = t.order.len();
+                    let row_h = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
                     for (i, &c) in t.order.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            let h = ui.add(egui::Label::new("↕").sense(egui::Sense::drag()));
-                            if h.dragged()
-                                && let Some(p) = ui.ctx().pointer_interact_pos()
-                            {
-                                let dy = p.y - h.rect.center().y;
-                                let steps = (dy / h.rect.height().max(1.0)).round() as i64;
-                                if steps != 0 {
-                                    let to = (i as i64 + steps).clamp(0, t.order.len() as i64 - 1)
-                                        as usize;
-                                    moved = Some((i, to));
+                        let name = &t.table.columns[c];
+                        if !found(name) {
+                            continue;
+                        }
+                        // Named by column, not by place: a drag keeps its row.
+                        let row = ui.push_id(("col", c), |ui| {
+                            ui.horizontal(|ui| {
+                                let side = ui.spacing().interact_size.y;
+                                let (rect, h) = ui.allocate_exact_size(
+                                    egui::vec2(16.0, side),
+                                    egui::Sense::drag(),
+                                );
+                                widgets::draw_icon(
+                                    ui.painter(),
+                                    Icon::Grip,
+                                    rect.center(),
+                                    11.0,
+                                    ui.visuals().weak_text_color(),
+                                );
+                                widgets::grab_cursor(ui, &h);
+                                let h = h.on_hover_text("drag to move");
+                                if h.drag_started() {
+                                    *drag = Some(c);
                                 }
-                            }
-                            let mut on = true;
-                            if ui.checkbox(&mut on, &t.table.columns[c]).changed() && !on {
-                                hide = Some(c);
-                            }
-                            if ui.small_button("↑").clicked() && i > 0 {
-                                moved = Some((i, i - 1));
-                            }
-                            if ui.small_button("↓").clicked() {
-                                moved = Some((i, (i + 1).min(t.order.len() - 1)));
-                            }
+                                if h.dragged()
+                                    && needle.is_empty()
+                                    && let Some(p) = h.interact_pointer_pos()
+                                {
+                                    let steps = ((p.y - rect.center().y) / row_h).round() as i64;
+                                    let to = (i as i64 + steps).clamp(0, n as i64 - 1) as usize;
+                                    if to != i {
+                                        moved = Some((i, to));
+                                    }
+                                }
+                                if h.drag_stopped() {
+                                    *drag = None;
+                                }
+                                let mut on = true;
+                                let w = (ui.available_width() - 2.0 * side - 20.0).max(40.0);
+                                let shown = ui
+                                    .scope(|ui| {
+                                        ui.set_max_width(w);
+                                        ui.checkbox(&mut on, name)
+                                    })
+                                    .inner;
+                                if shown.changed() && !on {
+                                    hide = Some(c);
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        let mut arrow = |ui: &mut Ui, icon, label: &str, to| {
+                                            ui.add_enabled_ui(to != i, |ui| {
+                                                if widgets::icon_button(ui, icon, label, "")
+                                                    .clicked()
+                                                {
+                                                    moved = Some((i, to));
+                                                }
+                                            });
+                                        };
+                                        let down = (i + 1).min(n - 1);
+                                        arrow(ui, Icon::Down, "Move down", down);
+                                        arrow(ui, Icon::Up, "Move up", i.saturating_sub(1));
+                                    },
+                                );
+                            })
+                            .response
+                            .rect
                         });
+                        if *drag == Some(c) {
+                            ui.painter().rect_stroke(
+                                row.inner.expand2(egui::vec2(2.0, 1.0)),
+                                3.0,
+                                ui.visuals().widgets.hovered.bg_stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                     }
                     if let Some((a, b)) = moved {
                         let c = t.order.remove(a);
@@ -2371,59 +3059,99 @@ impl App {
                     if let Some(c) = hide {
                         crate::colorder::hide(&mut t.order, &mut t.hidden_after, c);
                     }
-                    ui.separator();
-                    for c in 0..t.table.columns.len() {
-                        if t.group_hidden.contains_key(&c) {
-                            ui.add_enabled(
-                                false,
-                                egui::Checkbox::new(
-                                    &mut false,
-                                    format!("{} (shown as a group level)", t.table.columns[c]),
-                                ),
-                            );
-                        } else if !t.order.contains(&c) {
+                    if hidden.iter().any(|&c| found(&t.table.columns[c])) {
+                        widgets::section(ui, "Hidden");
+                    }
+                    for c in hidden {
+                        let name = &t.table.columns[c];
+                        if !found(name) {
+                            continue;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add_space(16.0 + ui.spacing().item_spacing.x);
                             let mut on = false;
-                            if ui.checkbox(&mut on, &t.table.columns[c]).changed() && on {
+                            if t.group_hidden.contains_key(&c) {
+                                let text = format!("{name} (shown as a group level)");
+                                ui.add_enabled(false, egui::Checkbox::new(&mut on, text));
+                            } else if ui.checkbox(&mut on, name).changed() && on {
                                 crate::colorder::show(&mut t.order, &mut t.hidden_after, c);
                             }
-                        }
+                        });
                     }
                 });
-            });
-        self.columns_dlg = open;
+        });
+        if !open {
+            self.columns_dlg = false;
+            self.columns_search.clear();
+            self.columns_drag = None;
+        }
     }
 
     fn export_window(&mut self, ctx: &egui::Context) {
         let Some(dlg) = &mut self.export_dlg else {
             return;
         };
-        let mut open = true;
-        let mut go = false;
-        egui::Window::new("Export rows")
-            .open(&mut open)
-            .show(ctx, |ui| {
-                let mut which = (dlg.tagged, dlg.selection);
+        let Some(t) = self.tabs.get_mut(self.active) else {
+            self.export_dlg = None;
+            return;
+        };
+        let (ntags, ncols) = (t.tags.len() as u64, t.order.len() as u64);
+        let selected = crate::copyfmt::summary(t);
+        // A choice that has no rows (any more) falls back to the view.
+        dlg.tagged &= ntags > 0;
+        // One cell is a selection too; none cannot be picked.
+        let can_select = dlg.selection || crate::copyfmt::selection_rows(t).is_some();
+        let (mut go, mut cancel) = (false, false);
+        let open = Dialog::new("Export rows", 420.0).show(ctx, |ui| {
+            let mut which = (dlg.tagged, dlg.selection);
+            widgets::section(ui, "Rows");
+            ui.radio_value(
+                &mut which,
+                (false, false),
+                format!("Rows in the current view ({})", fmt_n(t.view.len())),
+            )
+            .on_hover_text("filtered and sorted as on screen");
+            ui.add_enabled_ui(ntags > 0, |ui| {
                 ui.radio_value(
                     &mut which,
-                    (false, false),
-                    "Rows in the current view (filter + sort)",
-                );
-                ui.radio_value(&mut which, (true, false), "Tagged rows only");
-                ui.radio_value(&mut which, (false, true), "Selection")
-                    .on_hover_text("the selected rows, or the rows and columns of the selected cells");
-                (dlg.tagged, dlg.selection) = which;
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut dlg.jsonl, false, "CSV");
-                    ui.radio_value(&mut dlg.jsonl, true, "JSONL");
-                });
-                ui.label(
-                    RichText::new(
-                    "Visible columns, in display order. UTF-8, LF line ends; bytes that are not valid UTF-8 become U+FFFD.",
+                    (true, false),
+                    match ntags {
+                        0 => "Tagged rows only".to_string(),
+                        n => format!("Tagged rows only ({})", fmt_n(n)),
+                    },
                 )
-                .weak(),
-                );
-                go = ui.button("Export…").clicked();
+                .on_hover_text("the tagged rows of the current view")
+                .on_disabled_hover_text("no row is tagged");
             });
+            let label = match &selected {
+                Some(s) => format!("Selection ({})", s.to_lowercase()),
+                None => "Selection".into(),
+            };
+            ui.add_enabled_ui(can_select, |ui| {
+                ui.radio_value(&mut which, (false, true), label)
+                    .on_hover_text(
+                        "the selected rows, or the rows and columns of the selected cells",
+                    )
+                    .on_disabled_hover_text("select cells or rows in the grid first");
+            });
+            (dlg.tagged, dlg.selection) = which;
+            widgets::section(ui, "Format");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut dlg.jsonl, false, "CSV");
+                ui.radio_value(&mut dlg.jsonl, true, "JSONL");
+            });
+            ui.add_space(4.0);
+            widgets::hint(
+                ui,
+                format!(
+                    "Visible columns ({}), in display order. UTF-8, LF line ends; bytes that \
+                     are not valid UTF-8 become U+FFFD.",
+                    fmt_n(ncols)
+                ),
+            );
+            (go, cancel) = widgets::buttons(ui, "Export…", true);
+        });
+        let open = open && !cancel;
         if go {
             let (tagged, selection, jsonl) = (dlg.tagged, dlg.selection, dlg.jsonl);
             self.export_dlg = None;
@@ -2454,7 +3182,7 @@ impl App {
                         Some((rows, cols)) if !cols.is_empty() => {
                             t.start_export_positions(p, rows, cols, fmt)
                         }
-                        _ => t.status = Some("not exported: nothing selected".into()),
+                        _ => t.status = Some("Not exported: nothing selected".into()),
                     }
                 } else {
                     let cols = t.order.clone();
@@ -2468,183 +3196,187 @@ impl App {
 
     fn small_dialogs(&mut self, ctx: &egui::Context) {
         if let Some((path, header, delim)) = &mut self.reopen_dlg {
-            let mut open = true;
-            let mut go = false;
-            egui::Window::new("Reopen with options")
-                .open(&mut open)
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.label(path.display().to_string());
-                    ui.checkbox(header, "First row is a header");
-                    ui.horizontal(|ui| {
-                        ui.label("Delimiter");
-                        for d in [",", ";", "tab", "|"] {
-                            ui.selectable_value(delim, d.to_string(), d);
-                        }
-                        ui.add(egui::TextEdit::singleline(delim).desired_width(30.0));
-                    });
-                    go = ui.button("Reopen").clicked();
-                });
-            if go {
-                let d = match delim.as_str() {
-                    "tab" | "\\t" => Some(b'\t'),
-                    s if s.len() == 1 => s.bytes().next(),
-                    _ => None,
-                };
-                let (path, header) = (path.clone(), *header);
-                match d {
-                    Some(d) => {
-                        self.reopen_dlg = None;
-                        if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
-                            self.reopen_with(i, header, d);
-                        }
+            let (mut go, mut cancel) = (false, false);
+            let d = delim_of(delim);
+            let open = Dialog::new("Reopen with options", 420.0).show(ctx, |ui| {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                ui.add(egui::Label::new(name.to_string_lossy()).truncate())
+                    .on_hover_text(path.display().to_string());
+                ui.add_space(4.0);
+                ui.checkbox(header, "First row is a header");
+                ui.horizontal(|ui| {
+                    ui.label("Delimiter");
+                    for (v, name) in [
+                        (",", "Comma"),
+                        (";", "Semicolon"),
+                        ("tab", "Tab"),
+                        ("|", "Pipe"),
+                    ] {
+                        ui.selectable_value(delim, v.to_string(), name);
                     }
-                    None => self.error = Some("delimiter: one character, or tab".into()),
+                    ui.label("Other");
+                    ui.add(egui::TextEdit::singleline(delim).desired_width(34.0));
+                });
+                if d.is_none() {
+                    ui.colored_label(ui.visuals().warn_fg_color, "One character, or tab.");
                 }
-            } else if !open {
+                (go, cancel) = widgets::buttons(ui, "Reopen", d.is_some());
+            });
+            if go && let Some(d) = d {
+                let (path, header) = (path.clone(), *header);
+                self.reopen_dlg = None;
+                if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
+                    self.ask_reopen(i, header, d);
+                }
+            } else if !open || cancel {
                 self.reopen_dlg = None;
             }
         }
-        let goto_hint = match self.tabs.get(self.active) {
-            Some(t) => match t.num_col() {
-                Some(c) => format!("row number ({} column)", t.table.columns[c]),
-                None if t.show_hash() => "row number (# column)".to_string(),
-                None => "row number (file row)".to_string(),
-            },
-            None => String::new(),
-        };
-        if let Some(text) = &mut self.goto {
-            let mut done = false;
-            let mut open = true;
-            egui::Window::new("Go to row")
-                .open(&mut open)
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    let r = ui.add(egui::TextEdit::singleline(text).hint_text(goto_hint));
-                    r.request_focus();
-                    if ui.input(|i| i.key_pressed(Key::Enter)) {
-                        done = true;
-                    }
-                });
-            if done {
-                if let (Ok(n), Some(t)) = (
-                    text.trim().replace(['_', ','], "").parse::<u64>(),
-                    self.tabs.get_mut(self.active),
-                ) {
-                    match t
-                        .row_of_number(n)
-                        .and_then(|r| t.view.position_of(r))
-                        .map(|p| t.reveal_pos(p))
-                    {
-                        Some(p) => {
-                            t.grid.selected = Some(p);
-                            grid::scroll_to(&mut t.grid, p);
-                            t.status = None;
-                        }
-                        None => t.status = Some(format!("row {n} is not in the current view")),
-                    }
-                }
-                self.goto = None;
-            } else if !open {
-                self.goto = None;
-            }
-        }
-        if let Some((row, text)) = &mut self.note_edit {
-            let mut open = true;
-            let mut save = false;
-            egui::Window::new(format!("Note for row {}", *row as u64 + 1))
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.add(egui::TextEdit::multiline(text).desired_rows(3));
-                    save = ui.button("Save").clicked();
-                });
-            if save {
-                if let Some(t) = self.tabs.get_mut(self.active) {
-                    t.tags.insert(*row, text.clone());
-                }
-                self.note_edit = None;
-            } else if !open {
-                self.note_edit = None;
-            }
-        }
+        self.goto_dialog(ctx);
+        self.note_dialog(ctx);
         if let Some(text) = &mut self.evidence_dlg {
-            let mut open = true;
-            let mut save = false;
-            egui::Window::new("forhunt evidence path")
-                .open(&mut open)
-                .show(ctx, |ui| {
-                    ui.label("Used in copied `forhunt show <id> -p <evidence>` commands.");
-                    ui.add(egui::TextEdit::singleline(text).desired_width(360.0));
-                    save = ui.button("Save").clicked();
-                });
+            let (mut save, mut cancel) = (false, false);
+            let open = Dialog::new("forhunt evidence path", 440.0).show(ctx, |ui| {
+                ui.label("Used in copied `forhunt show <id> -p <evidence>` commands.");
+                let r = ui.add(
+                    egui::TextEdit::singleline(text)
+                        .hint_text("folder or file given to forhunt")
+                        .desired_width(f32::INFINITY),
+                );
+                let enter = widgets::enter(ui, &r);
+                (save, cancel) = widgets::buttons(ui, "Save", true);
+                save |= enter;
+            });
             if save {
                 self.settings.evidence = text.clone();
                 self.settings.save();
-                self.evidence_dlg = None;
-            } else if !open {
+            }
+            if save || cancel || !open {
                 self.evidence_dlg = None;
             }
         }
         if self.help {
-            egui::Window::new("Keyboard shortcuts")
-                .open(&mut self.help)
-                .show(ctx, |ui| {
-                    egui::Grid::new("keys").striped(true).show(ui, |ui| {
-                        for (k, v) in [
-                            ("Ctrl+O", "open files"),
-                            ("Ctrl+W", "close tab"),
-                            ("Ctrl+F", "global search"),
-                            ("Ctrl+L", "query bar"),
-                            ("Ctrl+D", "show / hide the detail pane"),
-                            ("F3 / Shift+F3", "next / previous match"),
-                            ("Ctrl+G", "go to row"),
-                            ("Arrows, PgUp/PgDn", "move selection"),
-                            ("Ctrl+Home / Ctrl+End", "first / last row"),
-                            ("Click / drag", "select a cell / a range of cells"),
-                            ("Shift+click, Shift+arrows", "extend the range"),
-                            ("Ctrl+click / Ctrl+drag", "add or remove cells and ranges"),
-                            ("Ctrl+A", "select all cells"),
-                            (
-                                "Row gutter (left edge)",
-                                "select rows: click, Shift, Ctrl, drag",
-                            ),
-                            (
-                                "Ctrl+C",
-                                "copy the selection with its column names (default format: Markdown; one cell: its value; Edit or right-click: Copy as)",
-                            ),
-                            ("Ctrl+Alt+C", "copy the selected values only, no column names"),
-                            (
-                                "Ctrl+Shift+C",
-                                "copy row as JSON (right-click: tab-separated)",
-                            ),
-                            ("Click header", "sort (again: descending, then off)"),
-                            ("Shift+click header", "add a sort column"),
-                            ("Right click", "header and cell menus"),
-                            ("Esc", "cancel the running operation"),
-                            ("Ctrl+= / Ctrl+-", "larger / smaller grid font"),
-                            ("Ctrl+0", "default grid font size"),
-                            ("Ctrl+wheel", "grid font size"),
-                        ] {
-                            ui.label(RichText::new(k).monospace());
-                            ui.label(v);
-                            ui.end_row();
-                        }
-                    });
-                });
+            self.help = shortcuts_dialog(ctx);
         }
-        if let Some(e) = self.error.clone() {
-            let mut open = true;
-            egui::Window::new("Error").open(&mut open).show(ctx, |ui| {
-                ui.label(e);
+        for (title, text) in [("Error", &mut self.error), ("Warning", &mut self.warning)] {
+            let Some(e) = text else { continue };
+            let mut ok = false;
+            let open = Dialog::new(title, 480.0).show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(e.as_str()).selectable(true).wrap());
+                    });
+                ui.add_space(6.0);
+                widgets::right(ui, |ui| {
+                    ok = ui.add(widgets::primary(ui, "OK")).clicked();
+                    if ui.button("Copy text").clicked() {
+                        ui.ctx().copy_text(e.clone());
+                    }
+                });
             });
-            if !open {
-                self.error = None;
+            if ok || !open {
+                *text = None;
             }
         }
     }
 
-    fn save_session(&mut self) {
-        let Some(t) = self.tab_ref() else { return };
+    fn goto_dialog(&mut self, ctx: &egui::Context) {
+        let Some(g) = &mut self.goto else { return };
+        let Some(t) = self.tabs.get_mut(self.active) else {
+            self.goto = None;
+            return;
+        };
+        let what = match t.num_col() {
+            Some(c) => format!("row number ({} column)", t.table.columns[c]),
+            None if t.show_hash() => "row number (# column)".to_string(),
+            None => "row number (file row)".to_string(),
+        };
+        let (mut go, mut cancel) = (false, false);
+        let open = Dialog::new("Go to row", 300.0).show(ctx, |ui| {
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut g.text)
+                    .hint_text(what)
+                    .desired_width(f32::INFINITY),
+            );
+            if !std::mem::replace(&mut g.focused, true) {
+                r.request_focus();
+            }
+            if r.changed() {
+                g.error = None;
+            }
+            let enter = widgets::enter(ui, &r);
+            if let Some(e) = &g.error {
+                ui.colored_label(ui.visuals().warn_fg_color, e);
+            }
+            (go, cancel) = widgets::buttons(ui, "Go", !g.text.trim().is_empty());
+            go |= enter;
+        });
+        if go {
+            match g.text.trim().replace(['_', ',', ' '], "").parse::<u64>() {
+                Err(_) => g.error = Some("A row number, like 1200.".into()),
+                Ok(n) => match t
+                    .row_of_number(n)
+                    .and_then(|r| t.view.position_of(r))
+                    .map(|p| t.reveal_pos(p))
+                {
+                    Some(p) => {
+                        t.grid.selected = Some(p);
+                        grid::scroll_to(&mut t.grid, p);
+                        t.status = None;
+                        self.goto = None;
+                        return;
+                    }
+                    None => g.error = Some(format!("Row {n} is not in the current view")),
+                },
+            }
+            // Type again at once.
+            g.focused = false;
+        } else if !open || cancel {
+            self.goto = None;
+        }
+    }
+
+    fn note_dialog(&mut self, ctx: &egui::Context) {
+        let Some(n) = &mut self.note_edit else { return };
+        // The tab the row is in, whichever one is in front now.
+        let Some(t) = self.tabs.iter_mut().find(|t| t.path == n.path) else {
+            self.note_edit = None;
+            return;
+        };
+        let title = format!("Note for row {}", t.row_number(n.row));
+        let (mut save, mut cancel) = (false, false);
+        let key = widgets::cmd(ctx, Key::Enter);
+        let open = Dialog::new(&title, 400.0)
+            .id(egui::Id::unique("fhv-note"))
+            .show(ctx, |ui| {
+                ui.label(RichText::new(t.title()).weak());
+                let r = ui.add(
+                    egui::TextEdit::multiline(&mut n.text)
+                        .hint_text("why this row matters")
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY),
+                );
+                if std::mem::take(&mut n.focus) {
+                    r.request_focus();
+                }
+                widgets::hint(ui, format!("Saving tags the row. {key} saves."));
+                (save, cancel) = widgets::buttons(ui, "Save", true);
+                save |= ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+            });
+        if save {
+            t.set_note(n.row, n.text.trim_end().to_string());
+        }
+        if save || cancel || !open {
+            self.note_edit = None;
+        }
+    }
+
+    /// Saves tab `i`'s session to a file the user picks; true once written.
+    fn save_session(&mut self, i: usize) -> bool {
+        let Some(t) = self.tabs.get(i) else {
+            return false;
+        };
         let mut s = session::capture(t);
         s.rule_set = self
             .settings
@@ -2663,15 +3395,22 @@ impl App {
         {
             if let Some(e) = refuse_target(&self.tabs, &p) {
                 self.error = Some(e);
-                return;
+                return false;
             }
             let r = serde_json::to_vec_pretty(&s)
                 .map_err(|e| e.to_string())
                 .and_then(|b| crate::settings::write_atomic(&p, &b).map_err(|e| e.to_string()));
-            if let Err(e) = r {
-                self.error = Some(format!("{}: {e}", p.display()));
+            match r {
+                Ok(()) => {
+                    let t = &mut self.tabs[i];
+                    t.tags_unsaved = false;
+                    t.status = Some(format!("Session saved to {}", p.display()));
+                    return true;
+                }
+                Err(e) => self.error = Some(format!("{}: {e}", p.display())),
             }
         }
+        false
     }
 
     fn load_session(&mut self) {
@@ -2715,7 +3454,7 @@ impl App {
                 self.settings.save();
             }
             if !warn.is_empty() {
-                self.error = Some(warn.join("\n"));
+                self.warning = Some(warn.join("\n"));
             }
         }
     }
@@ -2724,7 +3463,7 @@ impl App {
         let Some(t) = self.tab_ref() else { return };
         let Some(c) = forhunt_col(t) else { return };
         if t.tags.is_empty() {
-            self.error = Some("no tagged rows".into());
+            self.error = Some("No tagged rows".into());
             return;
         }
         let mut out = String::new();
@@ -2753,6 +3492,11 @@ impl App {
 
 enum HeaderAction {
     Sort(usize, bool),
+    /// By file position / by Sigma level: true = descending.
+    SortRows(bool),
+    SortSigma(bool),
+    TaggedOnly,
+    Columns,
     DateFormat(usize),
     Hide(usize),
     Freeze(usize),
@@ -2766,53 +3510,460 @@ enum HeaderAction {
 /// headers, or in another format. Returns (format, headers).
 fn copy_menu(
     ui: &mut Ui,
+    enabled: bool,
     default: crate::copyfmt::Format,
     as_headers: &mut bool,
 ) -> Option<(Option<crate::copyfmt::Format>, bool)> {
     let mut pick = None;
-    let key = |m| ui.ctx().format_shortcut(&KeyboardShortcut::new(m, Key::C));
-    let (k, kh) = (
-        key(Modifiers::COMMAND),
-        key(Modifiers::COMMAND | Modifiers::ALT),
+    let ctx = ui.ctx().clone();
+    let key = |m| widgets::keys(&ctx, m, Key::C);
+    let tip = format!(
+        "the column names, then the selected cells, as {}",
+        default.label()
     );
-    if ui
-        .add(egui::Button::new("Copy with headers").shortcut_text(k))
-        .on_hover_text(format!(
-            "the column names, then the selected cells, as {}",
-            default.label()
-        ))
-        .clicked()
-    {
+    let copy = key(Modifiers::COMMAND);
+    if widgets::entry(ui, enabled, "Copy with headers", &copy, &tip) {
         pick = Some((None, true));
-        ui.close();
     }
-    if ui
-        .add(egui::Button::new("Copy values").shortcut_text(kh))
-        .on_hover_text("the selected cells without the column names")
-        .clicked()
-    {
+    let values = key(Modifiers::COMMAND | Modifiers::ALT);
+    let tip = "the selected cells without the column names";
+    if widgets::entry(ui, enabled, "Copy values", &values, tip) {
         pick = Some((None, false));
-        ui.close();
     }
-    ui.menu_button("Copy as", |ui| {
-        ui.checkbox(as_headers, "with headers");
-        ui.separator();
-        for f in crate::copyfmt::Format::ALL {
-            let label = if f == default {
-                format!("{}  (default)", f.label())
-            } else {
-                f.label().to_string()
-            };
-            if ui.radio(f == default, label).clicked() {
-                pick = Some((Some(f), *as_headers));
-                ui.close();
+    ui.add_enabled_ui(enabled, |ui| {
+        widgets::menu_button(ui, "Copy as", |ui| {
+            for f in crate::copyfmt::Format::ALL {
+                let label = if f == default {
+                    format!("{}  (default)", f.label())
+                } else {
+                    f.label().to_string()
+                };
+                if widgets::item(ui, &label) {
+                    pick = Some((Some(f), *as_headers));
+                }
             }
-        }
+            ui.separator();
+            ui.checkbox(as_headers, "With headers")
+                .on_hover_text("start with the column names");
+        });
     });
     pick
 }
 
+/// Box of a filter-row field, drawn around the text and its button. The
+/// closure lights its outline once the focus is known.
+fn filter_field(ui: &Ui, rect: egui::Rect) -> impl Fn(&Ui, bool) + use<> {
+    let v = ui.visuals();
+    let (rest, focus) = (v.widgets.inactive.bg_stroke, v.widgets.hovered.bg_stroke);
+    ui.painter().rect(
+        rect,
+        3.0,
+        v.text_edit_bg_color(),
+        rest,
+        egui::StrokeKind::Inside,
+    );
+    move |ui: &Ui, on: bool| {
+        if on {
+            ui.painter()
+                .rect_stroke(rect, 3.0, focus, egui::StrokeKind::Inside);
+        }
+    }
+}
+
+/// Conditions of a column, each with its ×; and / or between them.
+fn filter_conditions(ui: &mut Ui, f: &mut ColFilter, fe: &mut FilterEdit) -> bool {
+    let mut changed = false;
+    let line = |ui: &mut Ui, text: String| {
+        ui.horizontal(|ui| {
+            let del = widgets::icon_button(ui, Icon::Close, "Remove condition", "remove").clicked();
+            ui.add(egui::Label::new(text).truncate());
+            del
+        })
+        .inner
+    };
+    if let Some(op) = &f.values
+        && line(ui, format!("values {}", op_text(op)))
+    {
+        f.values = None;
+        fe.values = None;
+        fe.touched = false;
+        changed = true;
+    }
+    let mut del = None;
+    for (i, op) in f.conds.iter().enumerate() {
+        if line(ui, op_text(op)) {
+            del = Some(i);
+        }
+    }
+    if let Some(i) = del {
+        f.conds.remove(i);
+        changed = true;
+    }
+    if f.conds.len() > 1 {
+        ui.horizontal(|ui| {
+            changed |= ui
+                .radio_value(&mut f.any, false, "Match all")
+                .on_hover_text("rows meeting every condition")
+                .changed();
+            changed |= ui
+                .radio_value(&mut f.any, true, "Match any")
+                .on_hover_text("rows meeting at least one")
+                .changed();
+        });
+    }
+    if !f.conds.is_empty() || f.values.is_some() {
+        ui.separator();
+    }
+    changed
+}
+
+/// "Add a condition": operator, value(s), Add (or Enter).
+fn filter_add(ui: &mut Ui, f: &mut ColFilter, fe: &mut FilterEdit) -> bool {
+    let mut changed = false;
+    let list_op = matches!(fe.op.as_str(), "in list" | "not in list");
+    let blank_op = matches!(fe.op.as_str(), "is blank" | "is not blank");
+    let list: Vec<String> = fe
+        .list
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    // An empty value would match everything, or nothing.
+    let ready = blank_op
+        || if list_op {
+            !list.is_empty()
+        } else {
+            !fe.a.is_empty() && (fe.op != "between" || !fe.b.is_empty())
+        };
+    let mut add = false;
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("op")
+            .width(104.0)
+            .selected_text(fe.op.clone())
+            .show_ui(ui, |ui| {
+                for o in OPS {
+                    ui.selectable_value(&mut fe.op, o.to_string(), *o);
+                }
+            });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            add = ui.add_enabled(ready, egui::Button::new("Add")).clicked();
+            if list_op || blank_op {
+                return;
+            }
+            let two = fe.op == "between";
+            let w = if two {
+                (ui.available_width() - 40.0) / 2.0
+            } else {
+                ui.available_width()
+            };
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let a = ui.add(
+                    egui::TextEdit::singleline(&mut fe.a)
+                        .hint_text(if two { "from" } else { "value" })
+                        .desired_width(w - 10.0),
+                );
+                if std::mem::take(&mut fe.focus) {
+                    a.request_focus();
+                }
+                add |= widgets::enter(ui, &a);
+                if two {
+                    ui.label("and");
+                    let b = ui.add(
+                        egui::TextEdit::singleline(&mut fe.b)
+                            .hint_text("to")
+                            .desired_width(w - 10.0),
+                    );
+                    add |= widgets::enter(ui, &b);
+                }
+            });
+        });
+    });
+    if list_op {
+        ui.add(
+            egui::TextEdit::multiline(&mut fe.list)
+                .hint_text("one value per line (paste a list)")
+                .desired_rows(4)
+                .desired_width(f32::INFINITY),
+        );
+    }
+    if add && ready {
+        f.conds.push(match fe.op.as_str() {
+            "in list" => Op::In(list),
+            "not in list" => Op::NotIn(list),
+            op => make_op(op, &fe.a, &fe.b),
+        });
+        fe.a.clear();
+        fe.b.clear();
+        fe.list.clear();
+        fe.focus = true;
+        changed = true;
+    }
+    changed |= ui
+        .checkbox(&mut f.case_sensitive, "Case sensitive")
+        .changed();
+    changed
+}
+
+/// The column's values with their counts, to tick.
+fn filter_values(ui: &mut Ui, f: &mut ColFilter, fe: &mut FilterEdit) -> bool {
+    let values = match &fe.values {
+        Some(v) if !v.is_empty() => v,
+        Some(_) => {
+            widgets::hint(ui, "No value list: too many distinct values.");
+            return false;
+        }
+        None => {
+            widgets::hint(ui, "Value list available once indexing finishes.");
+            return false;
+        }
+    };
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(format!(
+            "Values ({}, counts in view)",
+            fmt_n(values.len() as u64)
+        ));
+        ui.add(
+            egui::TextEdit::singleline(&mut fe.value_search)
+                .hint_text("search values")
+                .desired_width(f32::INFINITY),
+        );
+    });
+    ui.horizontal(|ui| {
+        for (label, on) in [("All", true), ("None", false)] {
+            if ui
+                .small_button(label)
+                .on_hover_text("tick / untick the values listed")
+                .clicked()
+            {
+                for &i in &fe.shown {
+                    fe.checked[i] = on;
+                }
+                fe.touched = true;
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.selectable_value(&mut fe.order, ValueOrder::Name, "A→Z");
+            ui.selectable_value(&mut fe.order, ValueOrder::Rare, "Rarest")
+                .on_hover_text("values seen the least first: what stands out");
+            ui.selectable_value(&mut fe.order, ValueOrder::Common, "Most common");
+        });
+    });
+    let want = (fe.value_search.clone(), fe.order);
+    if fe.shown_for.as_ref() != Some(&want) {
+        let needle = fe.value_search.to_lowercase();
+        fe.shown = (0..values.len())
+            .filter(|&i| needle.is_empty() || values[i].0.to_lowercase().contains(&needle))
+            .collect();
+        // Values absent from the view stay last: they are not "rare" in it.
+        fe.shown.sort_by(|&a, &b| {
+            let ((va, na), (vb, nb)) = (&values[a], &values[b]);
+            let by_name = || va.to_lowercase().cmp(&vb.to_lowercase());
+            match fe.order {
+                ValueOrder::Name => by_name(),
+                ValueOrder::Common => nb.cmp(na).then_with(by_name),
+                ValueOrder::Rare => (*na == 0, na).cmp(&(*nb == 0, nb)).then_with(by_name),
+            }
+        });
+        fe.shown_for = Some(want);
+    }
+    // Only the visible part of the list is laid out. In a low window it
+    // leaves room for the conditions above it and the button below.
+    let row_h = ui.spacing().interact_size.y;
+    let above = 330.0 + f.conds.len() as f32 * (row_h + ui.spacing().item_spacing.y);
+    let room = ui.ctx().content_rect().height() - above;
+    egui::ScrollArea::vertical()
+        .max_height(room.clamp(80.0, 260.0))
+        .auto_shrink([false, true])
+        .show_rows(ui, row_h, fe.shown.len(), |ui, range| {
+            for &i in &fe.shown[range] {
+                let (v, n) = &values[i];
+                let label = if v.is_empty() {
+                    "(blank)".to_string()
+                } else {
+                    grid::display_text(v).into_owned()
+                };
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(fmt_n(*n)).weak());
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let r = ui.add(egui::Checkbox::new(
+                                &mut fe.checked[i],
+                                egui::AtomExt::atom_shrink(label.as_str(), true),
+                            ));
+                            fe.touched |= r.changed();
+                            let name = format!("{label}   ({})", fmt_n(*n));
+                            ui.ctx().accesskit_node_builder(r.id, |n| n.set_label(name));
+                        });
+                    });
+                });
+            }
+        });
+    ui.add_space(4.0);
+    widgets::right(ui, |ui| {
+        if ui
+            .add_enabled(fe.touched, widgets::primary(ui, "Apply value selection"))
+            .on_disabled_hover_text("tick or untick values first")
+            .clicked()
+        {
+            // Exact values: the shorter list selects the same rows.
+            f.set_values(
+                values
+                    .iter()
+                    .zip(&fe.checked)
+                    .map(|(v, c)| (v.0.as_str(), *c)),
+            );
+            fe.touched = false;
+            changed = true;
+        }
+        let ticked = fe.checked.iter().filter(|c| **c).count();
+        ui.label(
+            RichText::new(format!(
+                "{} of {} ticked",
+                fmt_n(ticked as u64),
+                fmt_n(values.len() as u64)
+            ))
+            .weak(),
+        );
+    });
+    changed
+}
+
+/// Keyboard shortcuts by task, in two columns.
+fn shortcuts_dialog(ctx: &egui::Context) -> bool {
+    let c = |k| widgets::cmd(ctx, k);
+    let m = |m, k| widgets::keys(ctx, Modifiers::COMMAND | m, k);
+    let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    let held = if mac { "Cmd" } else { "Ctrl" };
+    let s = |x: &str| x.to_string();
+    let groups: [(&str, Vec<(String, &str)>); 5] = [
+        (
+            "Files",
+            vec![
+                (c(Key::O), "open files"),
+                (c(Key::W), "close tab"),
+                (s("Ctrl+Tab"), "next tab (Shift: previous)"),
+                (c(Key::Comma), "settings"),
+            ],
+        ),
+        (
+            "Find",
+            vec![
+                (c(Key::F), "search every column"),
+                (s("F3 / Shift+F3"), "next / previous match"),
+                (c(Key::L), "query bar"),
+                (c(Key::G), "go to row"),
+                (
+                    c(around::KEY),
+                    "events around the selected row's time (Shift: back)",
+                ),
+                (s("Click header"), "sort (again: descending, then off)"),
+                (s("Shift+click header"), "add a sort column"),
+            ],
+        ),
+        (
+            "Move and select",
+            vec![
+                (s("Arrows, PgUp/PgDn"), "move selection"),
+                (format!("{held}+Home / End"), "first / last row"),
+                (s("Click / drag"), "select a cell / a range of cells"),
+                (s("Shift+click, arrows"), "extend the range"),
+                (
+                    format!("{held}+click / drag"),
+                    "add or remove cells and ranges",
+                ),
+                (c(Key::A), "select all cells"),
+                (
+                    s("Row gutter (left edge)"),
+                    "select rows: click, Shift, drag",
+                ),
+            ],
+        ),
+        (
+            "Tag and copy",
+            vec![
+                (c(Key::T), "tag / untag the selected rows"),
+                (
+                    c(Key::C),
+                    "copy the selection with its column names (one cell: its value)",
+                ),
+                (m(Modifiers::ALT, Key::C), "copy the values only"),
+                (m(Modifiers::SHIFT, Key::C), "copy the row as JSON"),
+                (s("Right click"), "header, cell and field menus"),
+                (s("Enter"), "IOCs tab: show the events of the selected IOCs"),
+            ],
+        ),
+        (
+            "View",
+            vec![
+                (c(Key::D), "show / hide the detail pane"),
+                (m(Modifiers::SHIFT, Key::D), "run Sigma detection"),
+                (
+                    format!("{} / {}", c(Key::Equals), c(Key::Minus)),
+                    "larger / smaller grid font",
+                ),
+                (c(Key::Num0), "default grid font size"),
+                (format!("{held}+wheel"), "grid font size"),
+                (s("Esc"), "close the dialog, or cancel what is running"),
+            ],
+        ),
+    ];
+    Dialog::new("Keyboard shortcuts", 820.0).show(ctx, |ui| {
+        let col = |ui: &mut Ui, groups: &[(&str, Vec<(String, &str)>)]| {
+            for (title, keys) in groups {
+                widgets::section(ui, title);
+                egui::Grid::new(("keys", *title))
+                    .num_columns(2)
+                    .min_col_width(130.0)
+                    .max_col_width(240.0)
+                    .spacing([12.0, 5.0])
+                    .show(ui, |ui| {
+                        for (k, v) in keys {
+                            // The same width in every group: one column.
+                            ui.horizontal(|ui| {
+                                ui.set_min_width(140.0);
+                                ui.label(RichText::new(k).color(ui.visuals().hyperlink_color));
+                            });
+                            ui.label(*v);
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(6.0);
+            }
+        };
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if ui.available_width() < 700.0 {
+                col(ui, &groups);
+                return;
+            }
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(395.0);
+                    col(ui, &groups[..3]);
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(395.0);
+                    col(ui, &groups[3..]);
+                });
+            });
+        });
+    })
+}
+
+impl NoteEdit {
+    fn new(t: &Tab, row: u32) -> NoteEdit {
+        NoteEdit {
+            path: t.path.clone(),
+            row,
+            text: t.tags.get(&row).cloned().unwrap_or_default(),
+            focus: true,
+        }
+    }
+}
+
 enum CellAction {
+    /// Events around a time, minutes on each side.
+    Around(around::Moment, i64),
     /// The selection: format (None: the default), with headers.
     Copy(Option<crate::copyfmt::Format>, bool),
     TagSelected,
@@ -2824,6 +3975,8 @@ enum CellAction {
     FilterEq(u64, usize, bool),
     ForhuntShow(u64),
     ColorLike(u64, usize),
+    /// The IOCs of a cell, in the IOCs tab.
+    Iocs(u64, usize),
 }
 
 /// `forhunt show <id> -p <evidence>` for data row `r`: the evidence this
@@ -2838,7 +3991,7 @@ fn forhunt_show_command(t: &Tab, r: u32, evidence: &str) -> Option<Result<String
     // shell command.
     if !valid_forhunt_id(&id) {
         return Some(Err(format!(
-            "not a forhunt id: {:?}",
+            "Not a forhunt id: {:?}",
             grid::display_text(&id)
         )));
     }
@@ -2914,6 +4067,62 @@ fn is_negated(op: &Op) -> bool {
     )
 }
 
+/// Something hides rows of the file.
+pub(crate) fn filtered(t: &Tab) -> bool {
+    t.filters.iter().any(ColFilter::is_active)
+        || t.query.residual.is_some()
+        || t.sigma.focus.is_some()
+        || t.iocs.focus.is_some()
+        || t.sigma.col_filter_rows().is_some()
+        || t.tagged_only
+        || t.bad_only
+        || (t.search_filter && !t.search.is_empty())
+}
+
+pub(crate) fn clear_filters(t: &mut Tab) {
+    for f in &mut t.filters {
+        *f = ColFilter::default();
+    }
+    crate::querybar::set_residual(t, None);
+    t.tagged_only = false;
+    t.bad_only = false;
+    t.sigma.set_focus(None);
+    t.iocs.focus = None;
+    t.sigma.clear_col_text();
+    // The search text is a filter too; the "only matches" box keeps the
+    // user's choice (D-040).
+    if t.search_filter {
+        t.search.clear();
+    }
+    t.requery();
+}
+
+/// `3 notes`, `1 note`.
+pub fn plural(n: u64, what: &str) -> String {
+    format!("{} {what}{}", fmt_n(n), if n == 1 { "" } else { "s" })
+}
+
+/// File name, then its folder: recent files are told apart by both.
+fn file_label(p: &Path) -> String {
+    match (p.file_name(), p.parent().and_then(Path::file_name)) {
+        (Some(f), Some(d)) => format!("{}  ({})", f.to_string_lossy(), d.to_string_lossy()),
+        _ => p.display().to_string(),
+    }
+}
+
+/// Entries of the display time zone menus.
+fn tz_entries(ui: &mut Ui, cur: &str) -> Option<&'static str> {
+    let mut out = None;
+    widgets::menu_title(ui, "Display only: the data is not changed");
+    for z in tz::COMMON {
+        if ui.radio(cur == *z, *z).clicked() {
+            out = Some(*z);
+            ui.close();
+        }
+    }
+    out
+}
+
 enum Chip {
     None,
     Invert,
@@ -2925,30 +4134,15 @@ enum Chip {
 fn chip(ui: &mut Ui, text: String, note: &str, negated: bool, tip: &str) -> Chip {
     let th = crate::theme::current(ui.ctx());
     let colors = if negated { th.chip_negated } else { th.chip };
-    let mut rt = chip_text(text, note, th.warning.0);
-    let b = |label: RichText| egui::Button::new(label.color(colors.fg.0)).fill(colors.bg.0);
-    if negated {
-        rt = rt.italics();
-    }
-    let mut out = Chip::None;
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.x = 1.0;
-        if ui.add(b(rt)).on_hover_text(tip).clicked() {
-            out = Chip::Invert;
-        }
-        if ui.add(b(RichText::new("×"))).on_hover_text(tip).clicked() {
-            out = Chip::Remove;
-        }
-    });
-    out
-}
-
-/// Chip label, in the warning colour when it carries a note.
-fn chip_text(text: String, note: &str, warn: egui::Color32) -> RichText {
-    if note.is_empty() {
-        RichText::new(text)
+    let fg = if note.is_empty() {
+        colors.fg.0
     } else {
-        RichText::new(text).color(warn)
+        th.warning.0
+    };
+    match widgets::chip(ui, &text, fg, colors.fg.0, colors.bg.0, negated, tip) {
+        (_, true) => Chip::Remove,
+        (true, _) => Chip::Invert,
+        _ => Chip::None,
     }
 }
 
@@ -3193,12 +4387,54 @@ pub fn fmt_n(n: u64) -> String {
     out
 }
 
+/// A long name with its middle left out: its start and its end (date,
+/// extension) tell files apart.
+fn shorten(name: &str, max: usize) -> String {
+    let n = name.chars().count();
+    if n <= max {
+        return name.to_string();
+    }
+    let end = max / 3;
+    let head: String = name.chars().take(max - end - 1).collect();
+    let tail: String = name.chars().skip(n - end).collect();
+    format!("{head}…{tail}")
+}
+
 fn fmt_bytes(n: u64) -> String {
     match n {
+        n if n < 1 << 10 => plural(n, "byte"),
         n if n >= 1 << 30 => format!("{:.2} GiB", n as f64 / (1u64 << 30) as f64),
         n if n >= 1 << 20 => format!("{:.1} MiB", n as f64 / (1u64 << 20) as f64),
         n => format!("{:.1} KiB", n as f64 / 1024.0),
     }
+}
+
+/// While files are dragged over the window: what dropping them does.
+fn drop_overlay(ctx: &egui::Context) {
+    let n = ctx.input(|i| i.raw.hovered_files.len());
+    if n == 0 {
+        return;
+    }
+    let rect = ctx.content_rect();
+    let v = ctx.global_style().visuals.clone();
+    let p = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("fhv-drop"),
+    ));
+    p.rect_filled(rect, 0.0, v.panel_fill.gamma_multiply(0.85));
+    p.rect_stroke(
+        rect.shrink(12.0),
+        8.0,
+        egui::Stroke::new(2.0, v.hyperlink_color),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("Drop to open {}", plural(n as u64, "item")),
+        egui::FontId::proportional(20.0),
+        v.strong_text_color(),
+    );
 }
 
 impl eframe::App for App {
@@ -3251,6 +4487,7 @@ impl eframe::App for App {
         let tz = self.tz.name.clone();
         let mut running = self.poll_conversions();
         running |= self.sigma.poll(&self.settings.sigma);
+        running |= self.poll_iocs();
         let mut clips = Vec::new();
         for t in &mut self.tabs {
             running |= t.poll(&tz);
@@ -3272,6 +4509,7 @@ impl eframe::App for App {
             .frame(&ctx, &mut self.settings, &mut self.style);
         self.appearance.shortcuts(&ctx, &mut self.settings);
         self.shortcuts(&ctx);
+        self.guard_quit(&ctx);
         let title = match self.tab_ref() {
             Some(t) => format!("{} — forhunt-viewer", t.shown_path()),
             None => "forhunt-viewer".into(),
@@ -3294,10 +4532,16 @@ impl eframe::App for App {
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
         if !self.tabs.is_empty() {
             egui::Panel::top("tabs").show(ui, |ui| self.tabs_bar(ui));
-            egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+            let front = self.iocs_front();
+            if !front {
+                egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+            }
         }
-        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        let show_sigma = self.tab_ref().is_some_and(|t| t.sigma.panel);
+        let front = self.iocs_front();
+        if !front {
+            egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        }
+        let show_sigma = !front && self.tab_ref().is_some_and(|t| t.sigma.panel);
         if show_sigma {
             egui::Panel::left("sigma")
                 .resizable(true)
@@ -3315,12 +4559,19 @@ impl eframe::App for App {
                     }
                 });
         }
-        if self.settings.detail_pane && !self.tabs.is_empty() {
+        if front {
+            self.iocs_page(ui);
+        } else if self.settings.detail_pane && !self.tabs.is_empty() {
             egui::Panel::right("detail")
                 .resizable(true)
-                .default_size(380.0)
+                .default_size((ui.available_width() * 0.36).clamp(260.0, 380.0))
                 .min_size(240.0)
-                .show(ui, |ui| self.detail_pane(ui));
+                .show(ui, |ui| {
+                    // Keeps its width whatever it shows (an empty pane
+                    // shrank to its minimum).
+                    ui.set_min_width(ui.available_width());
+                    self.detail_pane(ui)
+                });
         } else if !self.tabs.is_empty() {
             // Closed: a strip at the right edge reopens it (#33).
             egui::Panel::right("detail_closed")
@@ -3328,29 +4579,22 @@ impl eframe::App for App {
                 .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(4.0))
                 .exact_size(34.0)
                 .show(ui, |ui| {
-                    let key = if cfg!(target_os = "macos") {
-                        "Cmd"
-                    } else {
-                        "Ctrl"
-                    };
-                    let b = ui
-                        .add(egui::Button::new("◀").min_size(egui::vec2(24.0, 28.0)))
-                        .on_hover_text(format!("show the detail pane ({key}+D)"));
-                    b.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Button, true, "Show detail pane")
-                    });
-                    if b.clicked() {
+                    let tip = format!("show the detail pane ({})", widgets::cmd(ui.ctx(), Key::D));
+                    if widgets::icon_button(ui, Icon::Left, "Show detail pane", &tip).clicked() {
                         self.settings.detail_pane = true;
                         self.settings.save();
                     }
                 });
         }
-        egui::CentralPanel::default().show(ui, |ui| self.grid(ui));
+        if !front {
+            egui::CentralPanel::default().show(ui, |ui| self.grid(ui));
+        }
         self.filter_editor(&ctx);
         self.date_format_dialog(&ctx);
         self.columns_window(&ctx);
         self.export_window(&ctx);
         self.small_dialogs(&ctx);
+        self.leave_dialog(&ctx);
         if crate::rules::window(
             &ctx,
             &mut self.rules_dlg,
@@ -3361,26 +4605,50 @@ impl eframe::App for App {
             self.rules_changed();
         }
 
-        if self.sigma_scroll {
-            self.appearance.settings_open = true;
-        }
+        drop_overlay(&ctx);
+
         let lib = &mut self.sigma;
+        let (keys, fields) = (&mut self.iocs.keys, &mut self.iocs.fields);
         let mut sigma_changed = false;
-        let scroll = &mut self.sigma_scroll;
+        let mut clear_cache = false;
+        let (cache_dir, cache_size) = (&self.cache_dir, &mut self.cache_size);
+        if !self.appearance.settings_open {
+            *cache_size = None;
+        }
         self.appearance
-            .settings_window(&ctx, &mut self.settings, &mut |ui, s| {
-                let jump = std::mem::take(scroll);
-                let r =
-                    egui::CollapsingHeader::new(RichText::new("Detection rules (Sigma)").strong())
-                        .default_open(true)
-                        .open(jump.then_some(true))
-                        .show(ui, |ui| {
-                            sigma_changed |= crate::sigma_ui::settings(ui, &mut s.sigma, lib);
-                        });
-                if jump {
-                    r.header_response.scroll_to_me(Some(egui::Align::TOP));
+            .settings_window(&ctx, &mut self.settings, &mut |ui, s, page| match page {
+                crate::appearance::Page::Rules => {
+                    sigma_changed |= crate::sigma_ui::settings(ui, &mut s.sigma, lib);
+                }
+                crate::appearance::Page::Lookups => {
+                    sigma_changed |= crate::iocs::settings(ui, &mut s.lookups, keys, fields);
+                }
+                _ => {
+                    widgets::section(ui, "Index cache");
+                    // Walked once per visit, not per frame.
+                    let n =
+                        *cache_size.get_or_insert_with(|| crate::settings::cache_size(cache_dir));
+                    ui.label(format!("{} in {}", fmt_bytes(n), cache_dir.display()));
+                    widgets::hint(
+                        ui,
+                        "Indexes, and converted UTF-16 / Windows-1252 copies, so a file opens \
+                         faster the next time. Rebuilt when needed.",
+                    );
+                    if ui
+                        .add_enabled(n > 0, egui::Button::new("Clear index cache"))
+                        .clicked()
+                    {
+                        clear_cache = true;
+                    }
                 }
             });
+        if clear_cache {
+            let freed = crate::settings::evict_cache(&self.cache_dir, 0);
+            self.cache_size = None;
+            if let Some(t) = self.tabs.get_mut(self.active) {
+                t.status = Some(format!("Cleared {} of cache", fmt_bytes(freed)));
+            }
+        }
         if sigma_changed {
             self.settings.save();
         }
@@ -3394,6 +4662,9 @@ impl eframe::App for App {
         }
     }
 }
+
+/// Why an entry about the file is off while its IOCs tab is in front.
+const IOCS_IN_FRONT: &str = "go to the tab of the file first";
 
 impl App {
     fn auto_detect_step(&mut self) {
@@ -3492,6 +4763,11 @@ pub fn row_json_for_test(t: &Tab, fields: &[String]) -> String {
 }
 
 #[cfg(test)]
+pub fn shorten_for_test(name: &str, max: usize) -> String {
+    shorten(name, max)
+}
+
+#[cfg(test)]
 pub fn pretty_json_for_test(v: &str) -> Option<String> {
     pretty_json(v)
 }
@@ -3514,53 +4790,73 @@ impl App {
 /// A delimiter as the status bar shows it.
 fn delim_name(d: u8) -> String {
     match d {
+        b',' => "comma".into(),
+        b';' => "semicolon".into(),
         b'\t' => "tab".into(),
+        b'|' => "pipe".into(),
         c => format!("'{}'", c as char),
     }
 }
 
+/// A status bar value that opens a menu: text at rest, a button under the
+/// pointer.
+fn quiet_menu(ui: &mut Ui, label: &str, tip: &str, add: impl FnOnce(&mut Ui)) {
+    ui.scope(|ui| {
+        egui::containers::menu::menu_style(ui.style_mut());
+        ui.spacing_mut().button_padding.x = 1.0;
+        widgets::menu_button(ui, RichText::new(label).weak().underline(), add).on_hover_text(tip);
+    });
+}
+
 /// Delimiters offered in the status bar, and how they are named there.
 pub const DELIMS: [(u8, &str); 4] = [
-    (b',', "comma ,"),
-    (b';', "semicolon ;"),
-    (b'\t', "tab"),
-    (b'|', "pipe |"),
+    (b',', "Comma ,"),
+    (b';', "Semicolon ;"),
+    (b'\t', "Tab"),
+    (b'|', "Pipe |"),
 ];
 
 /// The status bar's delimiter button; returns the delimiter picked or typed.
 fn delim_menu(ui: &mut Ui, cur: u8, custom: &mut String) -> Option<u8> {
     let mut out = None;
-    let b = ui.menu_button(RichText::new(delim_name(cur)).weak(), |ui| {
-        ui.label(RichText::new("Split columns on").weak());
+    let tip = "delimiter: click to split the columns on another character";
+    quiet_menu(ui, &delim_name(cur), tip, |ui| {
+        widgets::menu_title(ui, "Split columns on");
         for (d, label) in DELIMS {
-            if ui.selectable_label(cur == d, label).clicked() {
+            if ui.radio(cur == d, label).clicked() {
                 out = Some(d);
                 ui.close();
             }
         }
         ui.horizontal(|ui| {
-            ui.label("other:");
+            ui.add_space(8.0);
+            ui.label("Other");
             let r = ui.add(
                 egui::TextEdit::singleline(custom)
                     .desired_width(28.0)
                     .char_limit(2),
             );
-            let go = ui.button("apply").clicked()
-                || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
-            let one = match custom.as_str() {
-                "\\t" => Some(b'\t'),
-                s if s.len() == 1 && s != "\"" && s != "\n" && s != "\r" => s.bytes().next(),
-                _ => None,
-            };
-            if go && let Some(d) = one {
-                out = Some(d);
+            let one = delim_of(custom);
+            let go = ui
+                .add_enabled(one.is_some(), egui::Button::new("Apply"))
+                .clicked()
+                || widgets::enter(ui, &r);
+            if go && one.is_some() {
+                out = one;
                 ui.close();
             }
         });
     });
-    b.response
-        .on_hover_text("delimiter: click to split the columns on another character");
     out.filter(|&d| d != cur)
+}
+
+/// The delimiter written in a text field.
+fn delim_of(s: &str) -> Option<u8> {
+    match s {
+        "tab" | "\\t" => Some(b'\t'),
+        s if s.len() == 1 && s != "\"" && s != "\n" && s != "\r" => s.bytes().next(),
+        _ => None,
+    }
 }
 
 /// `text` in `color`, with the global search's matches in the find-hit

@@ -10,6 +10,7 @@ pub mod export;
 pub mod filter;
 pub mod group;
 pub mod index;
+pub mod ioc;
 pub mod progress;
 pub mod query;
 pub mod rownum;
@@ -18,6 +19,7 @@ pub mod sort;
 pub mod source;
 pub mod table;
 pub mod time;
+pub mod tld;
 pub mod view;
 
 pub use dialect::{Dialect, Encoding};

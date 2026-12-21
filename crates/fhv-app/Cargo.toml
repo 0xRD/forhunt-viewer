@@ -38,6 +38,17 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 
+# API keys of the IOC lookups: the OS credential store, one crate per system
+# (the `keyring` crate itself is for its command line and older callers).
+keyring-core = "1.1"
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = { version = "1.1", default-features = false }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus-secret-service-keyring-store = { version = "1.0", default-features = false, features = ["rt-async-io-crypto-rust"] }
+
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["eframe"] }
 tempfile.workspace = true
@@ -47,6 +58,7 @@ workspace = true
 
 # Finder "Open With" delivers files through an Apple Event, not argv.
 [target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0", default-features = false, features = ["keychain"] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSURL", "NSString", "NSObject"] }
 

@@ -9,6 +9,7 @@
 
 mod app;
 mod appearance;
+mod around;
 mod autosize;
 mod colorder;
 mod convert;
@@ -18,10 +19,14 @@ mod dupes;
 mod fonts;
 mod grid;
 mod groups;
+mod iocs;
+mod iocs_app;
+mod lookup;
 #[cfg(target_os = "macos")]
 mod macos;
 mod querybar;
 mod rules;
+mod secrets;
 mod selection;
 mod session;
 mod settings;
@@ -35,17 +40,24 @@ mod ui_tests;
 #[cfg(test)]
 mod ui_tests_appearance;
 #[cfg(test)]
+mod ui_tests_around;
+#[cfg(test)]
 mod ui_tests_columns;
 #[cfg(test)]
 mod ui_tests_groups;
 #[cfg(test)]
+mod ui_tests_iocs;
+#[cfg(test)]
 mod ui_tests_issues;
+#[cfg(test)]
+mod ui_tests_menus;
 #[cfg(test)]
 mod ui_tests_rules;
 #[cfg(test)]
 mod ui_tests_selection;
 #[cfg(test)]
 mod ui_tests_sigma;
+mod widgets;
 
 use std::path::PathBuf;
 

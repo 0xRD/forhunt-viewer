@@ -175,44 +175,47 @@ const EXAMPLES: [(&str, &str); 4] = [
 
 /// The dialog; returns false when it is closed (applied or cancelled).
 pub fn show(dlg: &mut DateFmtDlg, t: &mut Tab, ctx: &egui::Context) -> bool {
-    let mut open = true;
     let mut apply = false;
     let mut cancel = false;
     let detected = match t.detected_kind(dlg.col) {
         Kind::Time(f) => f.describe(),
         _ => "not a date".into(),
     };
-    egui::Window::new(format!("Date format: {}", t.table.columns[dlg.col]))
+    let title = format!("Date format: {}", t.table.columns[dlg.col]);
+    let open = crate::widgets::Dialog::new(&title, 480.0)
         .id(egui::Id::unique(("date-format", dlg.col)))
-        .open(&mut open)
-        .collapsible(false)
-        .default_width(460.0)
         .show(ctx, |ui| {
-            ui.label(RichText::new(format!("Detected: {detected}")).weak());
-            ui.horizontal_wrapped(|ui| {
-                ui.radio_value(&mut dlg.mode, Mode::Auto, "Auto (as detected)");
-                ui.radio_value(&mut dlg.mode, Mode::NotDate, "Not a date");
-                ui.radio_value(&mut dlg.mode, Mode::Preset, "Preset");
-                ui.radio_value(&mut dlg.mode, Mode::Custom, "Custom format");
-            });
-            ui.label(RichText::new(mode_help(dlg.mode)).small().weak());
-            if dlg.mode == Mode::Preset {
-                egui::ComboBox::from_id_salt(("date-preset", dlg.col))
-                    .width(380.0)
-                    .selected_text(Shape::PRESETS[dlg.preset].1)
-                    .show_ui(ui, |ui| {
-                        for (i, p) in Shape::PRESETS.iter().enumerate() {
-                            ui.selectable_value(&mut dlg.preset, i, p.1);
-                        }
+            let kind = dlg.kind(t);
+            // Scrolls in a low window: the buttons under it stay in reach.
+            let room = (ctx.content_rect().height() - 150.0).max(120.0);
+            egui::ScrollArea::vertical()
+                .max_height(room)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(format!("Detected: {detected}")).weak());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.radio_value(&mut dlg.mode, Mode::Auto, "Auto (as detected)");
+                        ui.radio_value(&mut dlg.mode, Mode::NotDate, "Not a date");
+                        ui.radio_value(&mut dlg.mode, Mode::Preset, "Preset");
+                        ui.radio_value(&mut dlg.mode, Mode::Custom, "Custom format");
                     });
-            }
-            if dlg.mode == Mode::Custom {
-                ui.add(
-                    egui::TextEdit::singleline(&mut dlg.pattern)
-                        .hint_text("%d/%m/%Y %H:%M:%S")
-                        .desired_width(f32::INFINITY),
-                );
-                ui.label(
+                    ui.label(RichText::new(mode_help(dlg.mode)).small().weak());
+                    if dlg.mode == Mode::Preset {
+                        egui::ComboBox::from_id_salt(("date-preset", dlg.col))
+                            .width(380.0)
+                            .selected_text(Shape::PRESETS[dlg.preset].1)
+                            .show_ui(ui, |ui| {
+                                for (i, p) in Shape::PRESETS.iter().enumerate() {
+                                    ui.selectable_value(&mut dlg.preset, i, p.1);
+                                }
+                            });
+                    }
+                    if dlg.mode == Mode::Custom {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dlg.pattern)
+                                .hint_text("%d/%m/%Y %H:%M:%S")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.label(
                     RichText::new(
                         "%Y %y %m %b %B %d %e %j %H %I %M %S %f %.f %3f %p %z %Z %a %s %T %F, \
                          spaces match any run of spaces",
@@ -220,98 +223,96 @@ pub fn show(dlg: &mut DateFmtDlg, t: &mut Tab, ctx: &egui::Context) -> bool {
                     .small()
                     .weak(),
                 );
-                egui::CollapsingHeader::new("Cheat sheet and examples")
-                    .id_salt(("date-cheat", dlg.col))
-                    .show(ui, |ui| {
-                        egui::Grid::new(("date-specs", dlg.col))
-                            .num_columns(2)
-                            .striped(true)
+                        egui::CollapsingHeader::new("Cheat sheet and examples")
+                            .id_salt(("date-cheat", dlg.col))
                             .show(ui, |ui| {
-                                for (k, v) in [
-                                    ("%Y  %y", "year 2024; two digits 24 (00-69 = 20xx)"),
-                                    ("%m  %b  %B", "month 03; Mar / mars; March"),
-                                    ("%d  %e", "day 01; day with a leading space"),
-                                    ("%j", "day of the year 1-366"),
-                                    ("%H  %I  %p", "hour 0-23; hour 1-12 with AM / PM"),
-                                    ("%M  %S", "minute, second"),
-                                    ("%f  %.f  %3f", "fraction digits; optional .123; exactly 3"),
-                                    ("%z  %Z", "+01:00 / +0100 / Z; UTC, GMT, CET..."),
-                                    ("%a", "weekday name (ignored)"),
-                                    ("%s", "Unix seconds"),
-                                    ("%T  %F", "%H:%M:%S; %Y-%m-%d"),
-                                ] {
-                                    ui.monospace(k);
-                                    ui.label(v);
-                                    ui.end_row();
+                                egui::Grid::new(("date-specs", dlg.col))
+                                    .num_columns(2)
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        for (k, v) in [
+                                            ("%Y  %y", "year 2024; two digits 24 (00-69 = 20xx)"),
+                                            ("%m  %b  %B", "month 03; Mar / mars; March"),
+                                            ("%d  %e", "day 01; day with a leading space"),
+                                            ("%j", "day of the year 1-366"),
+                                            ("%H  %I  %p", "hour 0-23; hour 1-12 with AM / PM"),
+                                            ("%M  %S", "minute, second"),
+                                            (
+                                                "%f  %.f  %3f",
+                                                "fraction digits; optional .123; exactly 3",
+                                            ),
+                                            ("%z  %Z", "+01:00 / +0100 / Z; UTC, GMT, CET..."),
+                                            ("%a", "weekday name (ignored)"),
+                                            ("%s", "Unix seconds"),
+                                            ("%T  %F", "%H:%M:%S; %Y-%m-%d"),
+                                        ] {
+                                            ui.monospace(k);
+                                            ui.label(v);
+                                            ui.end_row();
+                                        }
+                                    });
+                                ui.label(RichText::new("Examples (click to use)").strong());
+                                for (cell, pat) in EXAMPLES {
+                                    ui.horizontal(|ui| {
+                                        ui.monospace(cell);
+                                        ui.label("→");
+                                        if ui.link(RichText::new(pat).monospace()).clicked() {
+                                            dlg.pattern = pat.to_string();
+                                        }
+                                    });
                                 }
                             });
-                        ui.label(RichText::new("Examples (click to use)").strong());
-                        for (cell, pat) in EXAMPLES {
-                            ui.horizontal(|ui| {
-                                ui.monospace(cell);
-                                ui.label("→");
-                                if ui.link(RichText::new(pat).monospace()).clicked() {
-                                    dlg.pattern = pat.to_string();
-                                }
-                            });
-                        }
-                    });
-            }
-            if dlg.mode != Mode::NotDate {
-                egui::Grid::new(("date-opts", dlg.col))
-                    .num_columns(2)
-                    .show(ui, |ui| {
-                        ui.label("d/M or M/d");
-                        ui.horizontal(|ui| {
-                            ui.radio_value(&mut dlg.order, Order::Ymd, "unsure (M/d)");
-                            ui.radio_value(&mut dlg.order, Order::Dmy, "day first");
-                            ui.radio_value(&mut dlg.order, Order::Mdy, "month first");
-                        });
-                        ui.end_row();
-                        ui.label("Zone of times without offset").on_hover_text(
-                            "the zone the file's times were written in when they carry no \
+                    }
+                    if dlg.mode != Mode::NotDate {
+                        egui::Grid::new(("date-opts", dlg.col))
+                            .num_columns(2)
+                            .show(ui, |ui| {
+                                ui.label("d/M or M/d");
+                                ui.horizontal(|ui| {
+                                    ui.radio_value(&mut dlg.order, Order::Ymd, "Unsure (M/d)");
+                                    ui.radio_value(&mut dlg.order, Order::Dmy, "Day first");
+                                    ui.radio_value(&mut dlg.order, Order::Mdy, "Month first");
+                                });
+                                ui.end_row();
+                                ui.label("Zone of times without offset").on_hover_text(
+                                    "the zone the file's times were written in when they carry no \
                              offset (Z, +02:00): UTC, an IANA name with DST (Europe/Paris) or \
                              a fixed offset (+05:30). Times with an offset and epochs are \
                              never shifted. Not the display zone (View > Time zone), which only \
                              changes how times are shown",
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut dlg.zone)
-                                .hint_text("UTC, Europe/Paris, +02:00")
-                                .desired_width(200.0),
-                        );
-                        ui.end_row();
-                        ui.label("Year of dates without one").on_hover_text(
-                            "syslog (Mar  1 12:34:56) and logcat (03-01 12:34:56) write no \
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dlg.zone)
+                                        .hint_text("UTC, Europe/Paris, +02:00")
+                                        .desired_width(200.0),
+                                );
+                                ui.end_row();
+                                ui.label("Year of dates without one").on_hover_text(
+                                    "syslog (Mar  1 12:34:56) and logcat (03-01 12:34:56) write no \
                              year: by default it is the year of the file's last change, the \
                              months after that change going to the year before; the header \
                              then shows (year?). Set it here when you know it",
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut dlg.year)
-                                .hint_text("e.g. 2024")
-                                .desired_width(80.0),
-                        );
-                        ui.end_row();
-                    });
-            }
-            ui.separator();
-            let kind = dlg.kind(t);
-            match &kind {
-                Err(e) => {
-                    ui.colored_label(ui.visuals().warn_fg_color, e);
-                }
-                Ok(k) => {
-                    let k = k.unwrap_or_else(|| t.detected_kind(dlg.col));
-                    preview(ui, dlg, k);
-                }
-            }
-            ui.horizontal(|ui| {
-                apply = ui
-                    .add_enabled(kind.is_ok(), egui::Button::new("Apply format"))
-                    .clicked();
-                cancel = ui.button("Cancel").clicked();
-            });
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dlg.year)
+                                        .hint_text("e.g. 2024")
+                                        .desired_width(80.0),
+                                );
+                                ui.end_row();
+                            });
+                    }
+                    ui.separator();
+                    match &kind {
+                        Err(e) => {
+                            ui.colored_label(ui.visuals().warn_fg_color, e);
+                        }
+                        Ok(k) => {
+                            let k = k.unwrap_or_else(|| t.detected_kind(dlg.col));
+                            preview(ui, dlg, k);
+                        }
+                    }
+                });
+            (apply, cancel) = crate::widgets::buttons(ui, "Apply format", kind.is_ok());
             if apply && let Ok(k) = kind {
                 t.set_kind(dlg.col, k);
             }
@@ -330,8 +331,13 @@ fn preview(ui: &mut egui::Ui, dlg: &DateFmtDlg, k: Kind) {
         .filter(|v| time::parse(v.as_bytes(), f).is_none())
         .count();
     let text = format!(
-        "Preview of the first {} values: {bad} not dates",
-        dlg.sample.len()
+        "Preview of the first {}: {}",
+        crate::app::plural(dlg.sample.len() as u64, "value"),
+        match bad {
+            0 => "all read as dates".into(),
+            1 => "1 is not a date".to_string(),
+            n => format!("{n} are not dates"),
+        }
     );
     ui.label(if bad > 0 {
         RichText::new(text).color(ui.visuals().warn_fg_color)

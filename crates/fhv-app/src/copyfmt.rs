@@ -109,7 +109,7 @@ const STATS_ROWS: u64 = 10_000;
 
 /// Delimited text: a cell is quoted (quotes doubled) when it holds the
 /// delimiter, a quote, CR or LF, as RFC 4180 and spreadsheets expect.
-fn delimited(out: &mut String, delim: char, cells: &[String], eol: &str) {
+pub(crate) fn delimited(out: &mut String, delim: char, cells: &[String], eol: &str) {
     for (i, v) in cells.iter().enumerate() {
         if i > 0 {
             out.push(delim);
@@ -596,7 +596,7 @@ pub fn copy(
     look: &Look,
 ) -> Option<Clip> {
     let Some(p) = plan(t, headers) else {
-        t.status = Some("nothing selected".into());
+        t.status = Some("Nothing selected".into());
         return None;
     };
     if fmt.is_none() && p.mask.is_none() && p.cells() == 1 {
@@ -609,7 +609,7 @@ pub fn copy(
     }
     if n > MAX_CELLS {
         t.status = Some(format!(
-            "not copied: {} cells selected, the limit is {}; use Export selection… \
+            "Not copied: {} cells selected, the limit is {}; use Export selection… \
              (right-click) to write them to a file",
             crate::app::fmt_n(n),
             crate::app::fmt_n(MAX_CELLS)
@@ -622,8 +622,8 @@ pub fn copy(
     }
     let names: Vec<String> = p.dcols.iter().map(|&c| rd.name(c)).collect();
     let status = format!(
-        "copied {} cells{} as {}",
-        crate::app::fmt_n(n),
+        "Copied {}{} as {}",
+        crate::app::plural(n, "cell"),
         if p.headers {
             " with headers"
         } else {
@@ -650,13 +650,13 @@ pub fn copy(
                 Some(build(rows, paints))
             }
             Err(e) => {
-                t.status = Some(format!("error: {e}"));
+                t.status = Some(format!("Error: {e}"));
                 None
             }
         };
     }
     if t.job.is_some() || !t.ready() {
-        t.status = Some("busy: wait for the current operation".into());
+        t.status = Some("Busy: wait for the current operation".into());
         return None;
     }
     t.table.progress.reset_cancel();
@@ -706,14 +706,14 @@ pub fn summary(t: &mut Tab) -> Option<String> {
     let ranges = if rows_mode { 1 } else { g.cells.ranges() };
     let mut s = if ranges == 1 {
         format!(
-            "{}: {} rows x {} cols",
-            if rows_mode { "rows" } else { "cells" },
-            crate::app::fmt_n(p.row_count()),
-            p.dcols.len()
+            "{}: {} x {}",
+            if rows_mode { "Rows" } else { "Cells" },
+            crate::app::plural(p.row_count(), "row"),
+            crate::app::plural(p.dcols.len() as u64, "column")
         )
     } else {
         format!(
-            "cells: {} in {} ranges",
+            "Cells: {} in {} ranges",
             crate::app::fmt_n(g.cells.cell_count()),
             ranges
         )
@@ -735,7 +735,11 @@ pub fn summary(t: &mut Tab) -> Option<String> {
     if let Some((_, Some((n, sum)))) = &t.sel_stats
         && *n > 0
     {
-        s.push_str(&format!("; {} numbers, sum {}", crate::app::fmt_n(*n), sum));
+        s.push_str(&format!(
+            "; {}, sum {}",
+            crate::app::plural(*n, "number"),
+            sum
+        ));
     }
     Some(s)
 }

@@ -193,7 +193,7 @@ fn ctrl_c_copies_a_2x3_block_as_tsv() {
     );
     assert_eq!(
         h.state().tabs[0].status.as_deref(),
-        Some("copied 6 cells with headers as TSV (tab-separated)")
+        Some("Copied 6 cells with headers as TSV (tab-separated)")
     );
     // Ctrl+Shift+C still copies the active row as JSON.
     let m = Modifiers::COMMAND | Modifiers::SHIFT;

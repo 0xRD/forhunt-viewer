@@ -49,6 +49,44 @@ enum Cmd {
         #[arg(long)]
         cache: Option<PathBuf>,
     },
+    /// Lists the IOCs of a file (builds or loads the index first): time,
+    /// MB/s and counts per kind
+    Iocs {
+        file: PathBuf,
+        #[arg(long)]
+        cache: Option<PathBuf>,
+    },
+}
+
+fn iocs(file: PathBuf, cache: Option<PathBuf>) -> Result<()> {
+    use fhv_engine::ioc;
+    let cache = cache.unwrap_or_else(|| std::env::temp_dir().join("fhv-bench-cache"));
+    let table = Table::open(&file, OpenOptions::new(cache))?;
+    table.build()?;
+    let done = Default::default();
+    let l = ioc::scan(&table, None, ioc::Limits::default(), &done, &|| false)?;
+    println!(
+        "iocs rows={} ms={:.0} mb_per_s={:.0} listed={} unlisted={} {}",
+        l.read,
+        l.ms,
+        table.file_len as f64 / 1e3 / l.ms,
+        l.items.len(),
+        l.unlisted,
+        mem()
+    );
+    for k in ioc::Kind::ALL {
+        let of = || l.items.iter().filter(|i| i.kind == k);
+        if let Some(top) = of().max_by_key(|i| i.count()) {
+            let n = of().count();
+            println!(
+                "  {:7} {n:>8}  most: {} ({})",
+                k.label(),
+                top.value,
+                top.count()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// (peak RSS, current RSS anon, current RSS file) in MiB, Linux only.
@@ -161,6 +199,7 @@ fn resolve(v: &mut serde_json::Value, col: &dyn Fn(&str) -> Result<usize>) -> Re
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Query { file, ops, cache } => query(file, ops, cache)?,
+        Cmd::Iocs { file, cache } => iocs(file, cache)?,
         Cmd::Index {
             file,
             access,

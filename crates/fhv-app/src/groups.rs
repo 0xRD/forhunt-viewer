@@ -337,15 +337,8 @@ pub fn row_menu(ui: &mut Ui, node: usize) -> Option<Action> {
         ("Expand all groups", Action::All(true), ""),
         ("Collapse all groups", Action::All(false), ""),
     ] {
-        let b = ui.button(label);
-        let b = if tip.is_empty() {
-            b
-        } else {
-            b.on_hover_text(tip)
-        };
-        if b.clicked() {
+        if crate::widgets::entry(ui, true, label, "", tip) {
             out = Some(a);
-            ui.close();
         }
     }
     out
@@ -365,9 +358,9 @@ pub fn bar(ui: &mut Ui, t: &mut Tab) {
                 ui.label(RichText::new("›").weak());
             }
             let name = t.table.columns.get(lv.col).map_or("?", String::as_str);
-            let r = ui
-                .menu_button(format!("{name}  {}", sort_mark(lv.sort)), |ui| {
-                    ui.label(RichText::new("Sort groups").strong());
+            let r =
+                crate::widgets::menu_button(ui, format!("{name}  {}", sort_mark(lv.sort)), |ui| {
+                    crate::widgets::menu_title(ui, "Sort groups");
                     for (s, label) in SORTS {
                         if ui.radio(lv.sort == s, label).clicked() {
                             act = Some(Action::Sort(i, s));
@@ -375,26 +368,19 @@ pub fn bar(ui: &mut Ui, t: &mut Tab) {
                         }
                     }
                     ui.separator();
-                    if i > 0 && ui.button("Move out (outer level)").clicked() {
+                    if i > 0 && crate::widgets::item(ui, "Move out (outer level)") {
                         act = Some(Action::Move(i, true));
-                        ui.close();
                     }
-                    if i + 1 < n && ui.button("Move in (inner level)").clicked() {
+                    if i + 1 < n && crate::widgets::item(ui, "Move in (inner level)") {
                         act = Some(Action::Move(i, false));
-                        ui.close();
                     }
-                    if ui.button("Remove grouping").clicked() {
+                    if crate::widgets::item(ui, "Remove grouping") {
                         act = Some(Action::Remove(i));
-                        ui.close();
                     }
-                })
-                .response;
+                });
             r.on_hover_text("sort the groups of this level, move or remove it");
-            if ui
-                .small_button("x")
-                .on_hover_text(format!("stop grouping by {name}"))
-                .clicked()
-            {
+            let label = format!("Stop grouping by {name}");
+            if crate::widgets::icon_button(ui, crate::widgets::Icon::Close, &label, "").clicked() {
                 act = Some(Action::Remove(i));
             }
         }
@@ -413,23 +399,27 @@ pub fn bar(ui: &mut Ui, t: &mut Tab) {
         if ui.button("Clear grouping").clicked() {
             act = Some(Action::Clear);
         }
-        if let Some(g) = &t.groups.tree {
+        if let Some(g) = t.groups.tree.as_ref().filter(|g| !g.nodes.is_empty()) {
             let top = g.nodes.iter().filter(|n| n.depth == 0).count();
-            ui.label(
-                RichText::new(format!(
-                    "{} groups, {} in all",
-                    crate::app::fmt_n(top as u64),
+            let count = RichText::new(if top == g.nodes.len() {
+                crate::app::plural(top as u64, "group")
+            } else {
+                format!(
+                    "{}, {} with the inner levels",
+                    crate::app::plural(top as u64, "group"),
                     crate::app::fmt_n(g.nodes.len() as u64)
-                ))
-                .weak(),
-            );
+                )
+            })
+            .weak();
+            // Whole on the next line rather than cut in two.
+            ui.add(eframe::egui::Label::new(count).extend());
         }
         let pending = t.groups.levels != t.groups.applied;
         if let Some(w) = &t.groups.warning {
             ui.label(RichText::new(w).color(ui.visuals().warn_fg_color));
         } else if pending && t.job.is_none() {
             ui.label(
-                RichText::new("grouping not applied (cancelled?)")
+                RichText::new("Grouping not applied (cancelled?)")
                     .color(ui.visuals().warn_fg_color),
             );
             if ui.button("Group again").clicked() {
