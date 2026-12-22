@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 fhv-engine.workspace = true
+fhv-netlog.workspace = true
 anyhow.workspace = true
 roaring.workspace = true
 serde.workspace = true

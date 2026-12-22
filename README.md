@@ -12,8 +12,44 @@ It is the graphical companion of
 - **Evidence, parsed for you**: `.evtx`, `$MFT`, `$J`, prefetch, registry
   hives, `.ost` / `.pst`, or a whole collection folder, merged into one
   timeline.
+- **Firewall and VPN logs** of [16 vendors](#supported-firewalls-and-vpns-beta), in beta:
+  Palo Alto, Fortinet, Cisco, Check Point, Juniper, Sophos and more. Drop the
+  log as it is, `.gz` included.
 - **CSV / TSV**: forhunt, Eric Zimmerman's tools (EvtxECmd, MFTECmd...),
   Hayabusa, plaso, or anything else.
+
+## Supported firewalls and VPNs (beta)
+
+> **Beta.** Checked against public samples, not yet against many real
+> networks. If a log is read wrong or not at all,
+> [open an issue](https://github.com/0xRD/forhunt-viewer/issues/new) with the
+> vendor, the version and an anonymised line (no real address, name or user).
+
+| Vendor | Products | Formats | VPN |
+|---|---|---|---|
+| Palo Alto Networks | PAN-OS firewalls, Panorama | syslog CSV, CEF, LEEF | GlobalProtect |
+| Fortinet | FortiGate | key=value, CSV, CEF | IPsec, SSL VPN |
+| Cisco | ASA, Firepower / FTD, Meraki MX | syslog | AnyConnect / Secure Client, IPsec |
+| Check Point | Quantum gateways | Log Exporter syslog, CEF, LEEF | Mobile Access, IPsec |
+| Juniper | SRX | structured and plain syslog | IPsec |
+| Sophos | Firewall (XG / XGS), UTM | key=value | SSL VPN, IPsec |
+| SonicWall | SonicOS firewalls, SMA 100 | key=value, CEF | SSL VPN, IPsec |
+| Stormshield | SNS | key=value (syslog or the appliance's own files) | SSL VPN, IPsec |
+| WatchGuard | Firebox | syslog, LEEF | SSL VPN, IPsec |
+| Forcepoint | NGFW | CEF, LEEF | - |
+| Ivanti / Pulse Secure | Connect Secure | standard, WELF | SSL VPN |
+| F5 | BIG-IP (APM, AFM, ASM) | syslog, key=value, CEF | APM |
+| Citrix | NetScaler ADC / Gateway | syslog, CEF | Gateway SSL VPN |
+| Netgate / OPNsense | pfSense, OPNsense | filterlog | OpenVPN, IPsec (strongSwan) |
+| Linux | netfilter (iptables, nftables, UFW, UniFi) | kernel log | OpenVPN, strongSwan |
+| Microsoft | Windows Defender Firewall | pfirewall.log | - |
+
+Any other vendor: CEF and LEEF messages are read too. Every vendor gives the
+same columns (`SrcIp`, `DstPort`, `User`, `Action`, `Outcome`...), so a Cisco
+and a Fortinet log make one timeline. No line is dropped: what no parser knows
+is kept as it is. [Details and limits](docs/GUIDE.md#firewall-and-vpn-logs).
+
+![Logs of five vendors in one timeline: product, category, outcome, addresses, and the fields of the selected row](docs/screenshots/firewall.png)
 
 ## Highlights
 

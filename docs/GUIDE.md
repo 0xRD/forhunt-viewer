@@ -16,6 +16,9 @@ version.
   reopening is instant; File > *Export rows…* saves it, or a filtered part.
   The forhunt evidence path is set for you, so *Copy `forhunt show`
   command* works straight away. 56,930 events (67 MB, 12 logs) take 0.1 s.
+- **Open firewall and VPN logs directly.** Drop the log of a firewall, a VPN
+  gateway or the syslog server that collects them: see
+  [Firewall and VPN logs](#firewall-and-vpn-logs).
 - **Instant open.** The first rows show in well under a second, while a
   parallel, quote-aware pass indexes the file in the background. The index
   is cached, so reopening a 5 GB file takes under a second.
@@ -358,6 +361,46 @@ version.
   - export the tagged ids (one per line, TAB, note) for the forhunt skill
     report.
 
+### Firewall and VPN logs
+
+**Beta**: checked against public samples, not yet against many real networks.
+If a log is read wrong or not at all,
+[open an issue](https://github.com/0xRD/forhunt-viewer/issues/new) with the
+vendor, the version and an anonymised line (no real address, name or user).
+The original line is always in `Raw`: check it before you conclude.
+
+The [supported vendors](../README.md#supported-firewalls-and-vpns-beta) are
+recognised by content, whatever the file name (`.gz` included), line by line:
+one syslog file may hold several devices. Files opened together become one
+timeline; an evidence folder gives one tab for the Windows evidence and one
+for the firewall logs found in it.
+
+- **Same columns for every vendor**: `TimeCreated`, `Product`, `Computer`,
+  `Category` (traffic, threat, web, dns, vpn, auth, admin, system), `LogType`,
+  `MsgId`, `Severity`, `Action` (the vendor's word), `Outcome` (allowed,
+  blocked, success, failure), source, destination and NAT addresses and ports,
+  `Protocol`, `Application`, `User`, `Rule`, zones, bytes, `Duration`, `Url`,
+  `Threat` and `Message`. Failed VPN logins of any vendor:
+  `Category in (vpn, auth) AND Outcome = failure`.
+- **Nothing is lost.** The vendor's other fields are in `Fields` (JSON), the
+  line itself in `Raw`, with its `File` and `Line`. Lines no parser knows are
+  rows too, with an empty `Product`; only blank lines and `#` headers are not.
+- **Times** are UTC when the line gives its time zone. When it does not, the
+  time is the device's own clock and `TimeNote` says `no time zone`: do not
+  compare it with UTC events before correcting it. A time without a year
+  (`Mar  2 10:15:30`) takes the latest year that does not put it after the
+  date of the file, and `TimeNote` says so: a file copied years later, without
+  its date, gets the wrong year.
+- **Source and destination.** `SrcIp` opened the connection. Cisco ASA writes
+  its addresses in another order for outbound connections: they are turned,
+  also on the closing lines when the opening one is in the log (`Fields` says
+  when it is not). For VPN events `SrcIp` is the remote end, and `BytesSent`
+  is what it sent.
+- **File > Open as** forces a file to be read as a firewall log, or as plain
+  text.
+- Not read: JSON exports (Palo Alto Cortex Data Lake, F5 telemetry), tables
+  exported from Check Point's console (open them as CSV).
+
 ### Limits
 
 - Line endings: LF and CRLF. Files with old Mac line endings (CR only) are
@@ -583,6 +626,8 @@ view of 1 M rows takes 0.8 s. See docs/DECISIONS.md D-013.
   - **Scans.** Text columns are scanned in parallel, behind a regex
     prefilter.
   - **Tests.** Property-tested against naive implementations.
+- `crates/fhv-netlog` reads firewall and VPN log lines: a line in, a record
+  with common field names out. It depends on `regex` only.
 - `crates/fhv-app` is the egui/eframe application with a custom virtual
   grid. Its scroll position is a row index, so huge files scroll smoothly
   (measured: 20 M real rows, and 1 B synthetic rows in an early grid

@@ -1638,6 +1638,7 @@ dependencies = [
  "egui_kittest",
  "embed-resource",
  "fhv-engine",
+ "fhv-netlog",
  "flate2",
  "fontique",
  "forhunt-core",
@@ -1692,6 +1693,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "fhv-netlog"
+version = "0.11.0"
+dependencies = [
+ "regex",
 ]
 
 [[package]]
