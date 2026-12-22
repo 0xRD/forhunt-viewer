@@ -65,6 +65,16 @@ fn latest(f: &std::fs::File) -> i64 {
 
 /// The logs inside folders, sorted by path (links are not followed).
 pub fn find(dirs: &[PathBuf], cancel: &AtomicBool) -> Vec<PathBuf> {
+    let mut logs: Vec<PathBuf> = files(dirs)
+        .into_par_iter()
+        .filter(|p| !cancel.load(Ordering::Relaxed) && is_log(p))
+        .collect();
+    logs.sort();
+    logs
+}
+
+/// Every file inside folders.
+pub(crate) fn files(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut stack: Vec<PathBuf> = dirs.iter().filter(|p| p.is_dir()).cloned().collect();
     let mut files = Vec::new();
     while let Some(d) = stack.pop() {
@@ -76,12 +86,7 @@ pub fn find(dirs: &[PathBuf], cancel: &AtomicBool) -> Vec<PathBuf> {
             }
         }
     }
-    let mut logs: Vec<PathBuf> = files
-        .into_par_iter()
-        .filter(|p| !cancel.load(Ordering::Relaxed) && is_log(p))
-        .collect();
-    logs.sort();
-    logs
+    files
 }
 
 fn is_gz(path: &Path) -> bool {
@@ -99,7 +104,7 @@ fn unzipped<'a>(r: impl Read + 'a, path: &Path) -> Box<dyn Read + 'a> {
 
 /// The text of a file: unzipped, and UTF-16 with a byte order mark (saved
 /// by Windows tools) as UTF-8.
-fn text_of<'a>(r: impl Read + 'a, path: &Path) -> Box<dyn Read + 'a> {
+pub(crate) fn text_of<'a>(r: impl Read + 'a, path: &Path) -> Box<dyn Read + 'a> {
     let mut r = unzipped(r, path);
     let mut mark = Vec::new();
     let failed = r.by_ref().take(2).read_to_end(&mut mark).err();
@@ -160,7 +165,7 @@ impl<R: Read> Read for Utf16<R> {
 }
 
 /// A line: UTF-8, else Windows-1252 (older devices).
-fn decode(b: &[u8]) -> std::borrow::Cow<'_, str> {
+pub(crate) fn decode(b: &[u8]) -> std::borrow::Cow<'_, str> {
     match std::str::from_utf8(b) {
         Ok(s) => s.into(),
         Err(_) => {
@@ -180,7 +185,7 @@ fn decode_head(b: &[u8]) -> std::borrow::Cow<'_, str> {
 }
 
 /// Counts what is read, for the progress bar.
-struct Counted<'a, R>(R, &'a AtomicU64);
+pub(crate) struct Counted<'a, R>(pub R, pub &'a AtomicU64);
 
 impl<R: Read> Read for Counted<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -336,7 +341,7 @@ pub fn run(
 }
 
 /// Since the epoch; zero when the system does not know.
-fn mtime(m: &std::fs::Metadata) -> std::time::Duration {
+pub(crate) fn mtime(m: &std::fs::Metadata) -> std::time::Duration {
     m.modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -611,7 +616,7 @@ fn json(extra: &[(String, String)]) -> String {
     out
 }
 
-fn cell(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn cell(out: &mut Vec<u8>, s: &str) {
     if s.bytes().any(|b| matches!(b, b',' | b'"' | b'\r' | b'\n')) {
         out.push(b'"');
         for (i, part) in s.split('"').enumerate() {

@@ -1638,6 +1638,7 @@ dependencies = [
  "egui_kittest",
  "embed-resource",
  "fhv-engine",
+ "fhv-jsonlog",
  "fhv-netlog",
  "flate2",
  "fontique",
@@ -1693,6 +1694,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "fhv-jsonlog"
+version = "0.12.0"
+dependencies = [
+ "fhv-netlog",
 ]
 
 [[package]]

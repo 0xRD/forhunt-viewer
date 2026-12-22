@@ -15,6 +15,9 @@ It is the graphical companion of
 - **Firewall and VPN logs** of [16 vendors](#supported-firewalls-and-vpns-beta), in beta:
   Palo Alto, Fortinet, Cisco, Check Point, Juniper, Sophos and more. Drop the
   log as it is, `.gz` included.
+- **JSON and cloud logs**, in beta: [Microsoft 365, Entra ID and AWS
+  CloudTrail](#supported-json-and-cloud-logs-beta) as one timeline, any other
+  JSON or JSON Lines file as a table with one column per field.
 - **CSV / TSV**: forhunt, Eric Zimmerman's tools (EvtxECmd, MFTECmd...),
   Hayabusa, plaso, or anything else.
 
@@ -50,6 +53,22 @@ and a Fortinet log make one timeline. No line is dropped: what no parser knows
 is kept as it is. [Details and limits](docs/GUIDE.md#firewall-and-vpn-logs).
 
 ![Logs of five vendors in one timeline: product, category, outcome, addresses, and the fields of the selected row](docs/screenshots/firewall.png)
+
+## Supported JSON and cloud logs (beta)
+
+| Source | Logs | Exports |
+|---|---|---|
+| Microsoft 365 | Unified Audit Log | Purview and PowerShell CSV (AuditData), Management Activity API and other JSON |
+| Microsoft Entra ID | sign-in and audit logs | JSON of the portal, Microsoft Graph, Azure Monitor and Log Analytics |
+| AWS | CloudTrail | S3 files (.json.gz), lookup-events, JSON Lines |
+| Any other | JSON and JSON Lines | one column per field: Suricata eve.json, Zeek, Elasticsearch, Splunk and EDR exports |
+
+Drop the export as it is, `.gz` included, or a folder of them. Microsoft 365,
+Entra ID and CloudTrail records share the same columns (`User`, `SrcIp`,
+`Action`, `Target`, `Outcome`, `Session`...), so an intrusion can be followed
+from one to the other. Forwarding rules, role changes and login errors are
+spelled out in `Message`. No record is dropped.
+[Details and limits](docs/GUIDE.md#json-and-cloud-logs).
 
 ## Highlights
 

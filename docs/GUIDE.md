@@ -19,6 +19,8 @@ version.
 - **Open firewall and VPN logs directly.** Drop the log of a firewall, a VPN
   gateway or the syslog server that collects them: see
   [Firewall and VPN logs](#firewall-and-vpn-logs).
+- **Open JSON and cloud logs directly.** Microsoft 365, Entra ID, AWS
+  CloudTrail, or any JSON: see [JSON and cloud logs](#json-and-cloud-logs).
 - **Instant open.** The first rows show in well under a second, while a
   parallel, quote-aware pass indexes the file in the background. The index
   is cached, so reopening a 5 GB file takes under a second.
@@ -401,8 +403,63 @@ for the firewall logs found in it.
   is what it sent.
 - **File > Open as** forces a file to be read as a firewall log, or as plain
   text.
-- Not read: JSON exports (Palo Alto Cortex Data Lake, F5 telemetry), tables
-  exported from Check Point's console (open them as CSV).
+- Not read: tables exported from Check Point's console (open them as CSV).
+  JSON exports (Palo Alto Cortex Data Lake, F5 telemetry) open as
+  [any other JSON](#json-and-cloud-logs), without the common columns.
+
+### JSON and cloud logs
+
+**Beta**: checked against public samples, not yet against many real tenants.
+If a log is read wrong,
+[open an issue](https://github.com/0xRD/forhunt-viewer/issues/new) with the
+product and an anonymised record. The original record is always in `Raw`:
+check it before you conclude.
+
+JSON is recognised by content, whatever the file name (`.gz` and the UTF-16
+of PowerShell included): one record per line (JSON Lines), records one after
+the other, a list, or a list inside an object, such as CloudTrail's `Records`
+or an Elasticsearch answer. Files opened together become one timeline for the
+cloud logs and one table for the others.
+
+- **Cloud logs**: the [supported ones](../README.md#supported-json-and-cloud-logs-beta)
+  get the same columns.
+  - `Category`: auth, admin, read, mail, file, data, threat or dlp; empty
+    when the record does not tell.
+  - `Outcome`: success or failure. For a Microsoft 365 logon it comes from the
+    operation and `LogonError`, because `ResultStatus` is "Success" on failed
+    logons too. An Entra ID sign-in with any error code is a failure,
+    interruptions such as an MFA prompt (50074, 50076) or "Keep me signed in"
+    (50140) included: read `ErrorCode` and `Message`.
+  - `Message`: what matters most in the record, such as the parameters of
+    `New-InboxRule`, the old and new values of a change, the subjects of mails
+    or the reason of a failure.
+  - `Session`: the session (Microsoft) or the access key (AWS). Filter on it
+    to follow one intruder.
+  - `SrcIp` is empty when AWS gives the name of a service instead; the name
+    is in `Fields`.
+- **Microsoft 365 audit exports** (Purview, `Search-UnifiedAuditLog`) are CSV
+  files with the record in an `AuditData` column: that record is read, the
+  other columns only repeat it. Excel cuts cells at 32,767 characters: a record
+  cut that way keeps its time, user and operation, and a note says so.
+- **Any other JSON** gets one column per field, `a.b` for a field inside
+  another, at most 250; rarer fields are in `Fields`. `TimeCreated` is taken
+  from the field that looks most like the time of the record, named in the
+  status bar: check it is the one you want. The original field keeps its
+  column.
+- **Times** are in UTC when the record gives its time zone, or when the
+  service documents its times as UTC (Microsoft 365). Otherwise the time is
+  as written and `TimeNote` says `no time zone`. Dates like `07/10/2023` are
+  not read as times: the month could be either number.
+- **Nothing is lost.** A damaged or unknown record is a row too, and a note
+  on opening counts them. `Line` is where the record starts in the file. When
+  the records are a list with a common name (`data`, `events`...), the note
+  says that what stands beside the list is not shown.
+- An evidence folder gives a tab for its cloud logs and one for its other
+  JSON files that hold several records with a time; configuration files are
+  left out.
+- **File > Open as** forces a file to be read as JSON, or as plain text (an
+  audit export then opens as the CSV it is).
+- Limit: one record can have 256 MB.
 
 ### Limits
 
@@ -631,6 +688,9 @@ view of 1 M rows takes 0.8 s. See docs/DECISIONS.md D-013.
   - **Tests.** Property-tested against naive implementations.
 - `crates/fhv-netlog` reads firewall and VPN log lines: a line in, a record
   with common field names out. It depends on `regex` only.
+- `crates/fhv-jsonlog` finds the records of a JSON file and reads them: cloud
+  records into common columns, any other into one column per field. It uses
+  `fhv-netlog` for the times.
 - `crates/fhv-app` is the egui/eframe application with a custom virtual
   grid. Its scroll position is a row index, so huge files scroll smoothly
   (measured: 20 M real rows, and 1 B synthetic rows in an early grid
