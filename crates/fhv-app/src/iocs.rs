@@ -25,7 +25,7 @@ use crate::widgets::{self, Dialog};
 
 /// More events than this are tagged only after a question.
 const TAG_ASK: u64 = 1_000;
-/// Events tagged in one go at most (as the grid's "Tag selected rows").
+/// Events tagged in one go at most (as the grid's "Tag / untag selected rows").
 const TAG_MAX: u64 = 1_000_000;
 
 /// Kinds as the page filters them.

@@ -99,7 +99,7 @@ fn filter_to_the_shown_value_finds_the_row_with_invalid_utf8() {
         s.extend(if i == 190_000 {
             &b"\xE9.exe\n"[..]
         } else {
-            &"é.exe\n".as_bytes()[..]
+            "é.exe\n".as_bytes()
         });
     }
     let t = open(d.path(), &s);

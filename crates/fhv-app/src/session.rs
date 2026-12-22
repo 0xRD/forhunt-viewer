@@ -1,9 +1,10 @@
 //! Sessions: filters, columns, sort and tags saved as JSON and restored.
 //! Columns are referenced by name so a session survives column reordering
 //! in a re-exported file; tags by data row number (same file only: the
-//! session records the file size to warn on mismatch).
+//! session records the size of the file, a hash of parts of it and of the
+//! tagged rows, to warn when they are not the same).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use fhv_engine::SortKey;
 use fhv_engine::filter::{Expr, Op};
@@ -11,11 +12,12 @@ use fhv_engine::group::Level;
 use serde::{Deserialize, Serialize};
 
 use crate::around::{Around, State, Wanted};
+use crate::convert::Reader;
 use crate::tab::{ColFilter, Tab};
 
 pub const VERSION: u32 = 1;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     pub version: u32,
     pub file: PathBuf,
@@ -70,11 +72,89 @@ pub struct Session {
     /// hold the view to go back to (the one older versions restore).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub around: Option<AroundSer>,
+    /// How the file was split: row numbers and columns depend on it
+    /// (absent in sessions of 0.13.0 and older, as the next three).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<fhv_engine::Dialect>,
+    /// Hash of the start, middle and end of the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample: Option<String>,
+    /// Hashes of the tagged rows, in the order of `tags` (the first
+    /// [`TAGS_CHECKED`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tagged: Vec<String>,
+    /// The evidence `file` was made from, when it is a CSV of the cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+}
+
+/// Evidence converted to a CSV: what the tab shows as its file, what must
+/// not be written to, and how to convert it again.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Source {
+    pub name: String,
+    pub evidence: String,
+    pub inputs: Vec<PathBuf>,
+    pub opened_by: Reader,
+    pub reader: Reader,
+}
+
+/// Tagged rows whose content is remembered.
+const TAGS_CHECKED: usize = 100_000;
+
+fn row_hash(fields: &[String]) -> String {
+    let mut h = blake3::Hasher::new();
+    for f in fields {
+        h.update(&(f.len() as u64).to_le_bytes());
+        h.update(f.as_bytes());
+    }
+    h.finalize().to_hex()[..16].to_string()
+}
+
+fn tag_hashes(tab: &Tab) -> Vec<String> {
+    // Read now, they would be those of the new content.
+    if tab.disk == fhv_engine::OnDisk::Changed {
+        return Vec::new();
+    }
+    let rows = tab.tags.keys().take(TAGS_CHECKED);
+    rows.map(|&r| tab.table.row_fields(r as u64).map(|f| row_hash(&f)))
+        .collect::<Result<_, _>>()
+        .unwrap_or_default()
+}
+
+/// Compares the tagged rows of a loaded session with what they held when
+/// it was saved.
+pub fn check_tags(tab: &Tab, check: &[(u32, String)]) -> Option<String> {
+    let n = tab.table.row_count();
+    let same = |r: u32, hash: &str| {
+        (r as u64) < n
+            && tab
+                .table
+                .row_fields(r as u64)
+                .is_ok_and(|f| row_hash(&f) == hash)
+    };
+    let other = check.iter().filter(|(r, h)| !same(*r, h)).count();
+    (other > 0).then(|| {
+        format!(
+            "{}: {other} of {} tagged rows do not hold what they did when the session was \
+             saved. The file has changed: tags and notes may be on other rows, and those past \
+             its end are gone.",
+            tab.title(),
+            check.len()
+        )
+    })
+}
+
+/// Is `file` one this program made from evidence?
+pub fn in_cache(file: &Path, cache: &Path) -> bool {
+    ["forhunt", "netlog", "jsonlog"]
+        .iter()
+        .any(|d| file.starts_with(cache.join(d)))
 }
 
 /// The events around a row's time (`around.rs`), with what was set in that
 /// view.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AroundSer {
     pub column: String,
     /// Data row, and its time (UTC): checked when the session is loaded.
@@ -127,7 +207,7 @@ pub fn kind_from_spec(s: &str) -> Option<fhv_engine::columns::Kind> {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ColFilterSer {
     pub quick: String,
     /// Absent in sessions of 0.3.1 and older.
@@ -227,6 +307,20 @@ fn around_ser(a: &Around, tab: &Tab) -> AroundSer {
     }
 }
 
+/// What a missing column leaves out of the view: `(what, column)`.
+fn lost<'a>(
+    filters: &'a [(String, ColFilterSer)],
+    sort: &'a [(String, bool)],
+    cols: &'a [String],
+) -> impl Iterator<Item = String> + 'a {
+    let filters = filters.iter().map(|(n, _)| ("filter", n));
+    let sort = sort.iter().map(|(n, _)| ("sort", n));
+    filters
+        .chain(sort)
+        .filter(|(_, n)| !cols.contains(n))
+        .map(|(what, n)| format!("{what} not restored: column {n} not in this file"))
+}
+
 /// What [`crate::around::restore`] needs once the file is indexed.
 fn around_de(a: &AroundSer, cols: &[String]) -> Result<Wanted, String> {
     let find = |n: &str| cols.iter().position(|c| c == n);
@@ -304,6 +398,18 @@ pub fn capture(tab: &Tab) -> Session {
         groups_collapsed: view.collapsed,
         hide_grouped: view.hide_cols,
         around: tab.around.as_ref().map(|a| around_ser(a, tab)),
+        dialect: Some(tab.table.dialect),
+        sample: Some(tab.table.sample().to_string()),
+        tagged: tag_hashes(tab),
+        source: tab.origin.as_ref().zip(tab.readers).map(
+            |((name, evidence), (opened_by, reader))| Source {
+                name: name.clone(),
+                evidence: evidence.clone(),
+                inputs: tab.inputs.clone(),
+                opened_by,
+                reader,
+            },
+        ),
     }
 }
 
@@ -317,6 +423,10 @@ pub fn apply(tab: &mut Tab, s: &Session) -> Vec<String> {
             "the session was saved for a file of {} bytes, this one has {}: tags may point at other rows",
             s.file_len, tab.table.file_len
         ));
+    } else if s.sample.as_deref().is_some_and(|x| x != tab.table.sample()) {
+        warn.push(
+            "the file has changed since the session was saved: tags may point at other rows".into(),
+        );
     }
     let find = |n: &str| tab.table.columns.iter().position(|c| c == n);
     let mut order = Vec::new();
@@ -334,6 +444,7 @@ pub fn apply(tab: &mut Tab, s: &Session) -> Vec<String> {
         tab.group_hidden.clear();
     }
     tab.grid.frozen = s.frozen.min(tab.display_count());
+    warn.extend(lost(&s.filters, &s.sort, &tab.table.columns));
     tab.sort = sort_de(&s.sort, s.sort_by_row, find);
     for f in tab.filters.iter_mut() {
         *f = ColFilter::default();
@@ -351,6 +462,8 @@ pub fn apply(tab: &mut Tab, s: &Session) -> Vec<String> {
         .cloned()
         .collect();
     tab.tags_unsaved = false;
+    let rows = s.tags.iter().map(|(r, _)| *r);
+    tab.tag_check = rows.zip(s.tagged.iter().cloned()).collect();
     tab.search = s.search.clone();
     tab.search_filter = s.search_filter;
     tab.tagged_only = s.tagged_only;
@@ -403,7 +516,11 @@ pub fn apply(tab: &mut Tab, s: &Session) -> Vec<String> {
     tab.groups.flipped.clear();
     if let Some(a) = &s.around {
         match around_de(a, &tab.table.columns) {
-            Ok(w) => tab.around_wanted = Some(Box::new(w)),
+            Ok(w) => {
+                let left = lost(&a.filters, &a.sort, &tab.table.columns);
+                warn.extend(left.map(|e| format!("view around a time: {e}")));
+                tab.around_wanted = Some(Box::new(w));
+            }
             Err(e) => warn.push(format!("the view around a time is not restored: {e}")),
         }
     }

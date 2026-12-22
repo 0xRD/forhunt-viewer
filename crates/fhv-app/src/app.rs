@@ -2,6 +2,7 @@
 //! bar and dialogs.
 
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, RichText, Ui};
+use fhv_engine::OnDisk;
 use fhv_engine::export::Format;
 use fhv_engine::filter::{Op, value_counts};
 use fhv_engine::sort::SortKey;
@@ -381,7 +382,7 @@ impl App {
 
     /// Opens a file as the table it is, whatever it looks like.
     fn open_plain(&mut self, p: PathBuf) {
-        if self.open_table(&p) {
+        if self.open_table(&p, None) {
             self.settings.add_recent(p);
             self.settings.save();
         }
@@ -421,15 +422,30 @@ impl App {
         }
     }
 
-    fn open_table(&mut self, path: &Path) -> bool {
+    /// Adds to the error box: one message must not hide another.
+    fn say_error(&mut self, text: String) {
+        add_text(&mut self.error, text);
+    }
+
+    fn say_warning(&mut self, text: String) {
+        add_text(&mut self.warning, text);
+    }
+
+    /// `dialect`: how to split it (None: as detected).
+    fn open_table(&mut self, path: &Path, dialect: Option<fhv_engine::Dialect>) -> bool {
         if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
             (self.active, self.iocs.front) = (i, false);
+            // Opened again because it has changed.
+            self.tabs[i].disk_allows("Not up to date");
+            if self.tabs[i].disk != OnDisk::Same {
+                self.reopen_changed(i);
+            }
             return true;
         }
         // Written by us, also when a session opens it again. A field of a log
         // can have a number for a name, which looks like a row of data.
         let ours = path.starts_with(self.cache_dir.join("jsonlog"));
-        let dialect = ours.then(fhv_engine::Dialect::default);
+        let dialect = dialect.or_else(|| ours.then(fhv_engine::Dialect::default));
         match Tab::open(path, &self.cache_dir, dialect) {
             Ok(mut t) => {
                 self.apply_prefs(&mut t);
@@ -438,9 +454,16 @@ impl App {
                 true
             }
             Err(e) => {
-                self.error = Some(format!("{}: {e}", path.display()));
+                self.say_error(format!("{}: {e}", path.display()));
                 false
             }
+        }
+    }
+
+    /// Reads a file that changed on disk again, split as it was.
+    fn reopen_changed(&mut self, i: usize) {
+        if let Some(d) = self.tabs.get(i).map(|t| t.table.dialect) {
+            self.ask_reopen(i, d.header, d.delim);
         }
     }
 
@@ -454,6 +477,7 @@ impl App {
             };
             let c = self.conversions.remove(i);
             match r {
+                Ok(all) if c.session.is_some() => self.restore_converted(&c, all),
                 Ok(all) => {
                     let n = all.len();
                     for done in all {
@@ -461,7 +485,7 @@ impl App {
                     }
                 }
                 Err(e) if e == "cancelled" => {}
-                Err(e) => self.error = Some(format!("{}: {e}", c.label)),
+                Err(e) => self.say_error(format!("{}: {e}", c.label)),
             }
         }
         !self.conversions.is_empty()
@@ -477,10 +501,11 @@ impl App {
             Reader::Json if both => format!("{} (JSON)", c.label),
             _ => c.label.clone(),
         };
-        if self.open_table(&done.csv) {
+        if self.open_table(&done.csv, None) {
             if let Some(t) = self.tabs.get_mut(self.active) {
                 t.origin = Some((label.clone(), c.evidence.clone()));
                 t.inputs = c.inputs.clone();
+                t.readers = Some((c.reader, done.reader));
                 // Written in input order (file by file): show one timeline,
                 // oldest first.
                 if t.sort.is_empty()
@@ -518,12 +543,7 @@ impl App {
             } else {
                 "forhunt warnings for"
             };
-            let text = format!("{who} {label}:\n{}", done.warnings.join("\n"));
-            // A folder may give both.
-            self.warning = Some(match self.warning.take().filter(|_| both) {
-                Some(w) => format!("{w}\n\n{text}"),
-                None => text,
-            });
+            self.say_warning(format!("{who} {label}:\n{}", done.warnings.join("\n")));
         }
     }
 
@@ -734,8 +754,8 @@ impl App {
     /// the gutter.
     fn tag_selection(&mut self) {
         let Some(t) = self.tab() else { return };
-        if t.grid.rows_active && !t.grid.rows.set.is_empty() {
-            let rows = t.grid.rows.set.ranges().to_vec();
+        let several = t.grid.rows_active && !t.grid.rows.set.is_empty() || t.grid.cells.is_multi();
+        if let Some((rows, _)) = crate::copyfmt::selection_rows(t).filter(|_| several) {
             t.tag_positions(&rows);
         } else if let Some(r) = t.grid.selected.and_then(|p| t.row_at(p)) {
             t.toggle_tag(r);
@@ -861,10 +881,18 @@ impl App {
         let mut d = old.table.dialect;
         d.header = header;
         d.delim = delim;
+        self.reopen_as(i, d);
+    }
+
+    fn reopen_as(&mut self, i: usize, d: fhv_engine::Dialect) {
+        let Some(old) = self.tabs.get(i) else { return };
+        // Fields of a row as it was split until now.
+        self.detail = None;
         match Tab::open(&old.path.clone(), &self.cache_dir, Some(d)) {
             Ok(mut t) => {
                 t.origin = old.origin.clone();
                 t.inputs = old.inputs.clone();
+                t.readers = old.readers;
                 self.apply_prefs(&mut t);
                 self.tabs[i].cancel_job();
                 self.tabs[i] = t;
@@ -934,7 +962,7 @@ impl App {
         let open = Dialog::new("Tagged rows not saved", 460.0).show(ctx, |ui| {
             ui.label(match leave {
                 Leave::Reopen(..) => {
-                    "Reading the file another way drops its tags and notes. A session keeps them:"
+                    "Reading the file again drops its tags and notes. A session keeps them:"
                 }
                 _ => "Tags and notes are kept only in a saved session:",
             });
@@ -1450,6 +1478,35 @@ impl App {
         });
     }
 
+    /// Under the toolbar when the file is no longer the one that was opened.
+    fn changed_bar(&mut self, ui: &mut Ui) {
+        let text = match self.tab_ref().map(|t| t.disk) {
+            Some(OnDisk::Grown) => {
+                "The file has grown since it was opened: the rows added are not shown, and the \
+                 last one shown may be cut."
+            }
+            Some(OnDisk::Replaced) => {
+                "Another file has taken this name since it was opened: the rows shown are those \
+                 of the file as it was opened."
+            }
+            Some(OnDisk::Changed) => {
+                "The file was changed after it was opened: rows, filters and counts may be \
+                 wrong. Nothing can be copied or exported until it is reopened."
+            }
+            _ => return,
+        };
+        let mut reopen = false;
+        egui::Panel::top("changed").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, text);
+                reopen = ui.button("Reopen").clicked();
+            });
+        });
+        if reopen {
+            self.reopen_changed(self.active);
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut Ui) {
         let focus = std::mem::take(&mut self.focus_search);
         let mut sigma_run = false;
@@ -1696,10 +1753,12 @@ impl App {
                 }
                 if let Some(r) = &t.query.residual {
                     let negated = matches!(r, fhv_engine::Expr::Not(_));
+                    let ranges = t.query_range_columns();
+                    let query_note: String = ranges.iter().map(|&c| excluded_note(t, c)).collect();
                     match chip(
                         ui,
-                        format!("Query: {}", t.query.residual_text),
-                        "",
+                        format!("Query: {}{query_note}", t.query.residual_text),
+                        &query_note,
                         negated,
                         "terms of the applied query that no single column's filter can \
                          hold (edit them in the query bar). Click: invert (NOT), x: remove",
@@ -2712,7 +2771,7 @@ impl App {
                 ui.separator();
                 let shortcut = widgets::cmd(ui.ctx(), Key::T);
                 if rows_mode {
-                    if widgets::entry(ui, true, "Tag selected rows", &shortcut, "") {
+                    if widgets::entry(ui, true, "Tag / untag selected rows", &shortcut, "") {
                         cell_action = Some(CellAction::TagSelected);
                     }
                 } else if widgets::entry(ui, true, "Tag / untag row", &shortcut, "") {
@@ -3633,10 +3692,95 @@ impl App {
 
     /// Opens the session's file and applies the session to it.
     pub(crate) fn apply_session(&mut self, s: &session::Session) {
+        let cached = session::in_cache(&s.file, &self.cache_dir);
+        match &s.source {
+            Some(src) if !s.file.is_file() => return self.convert_again(s, src),
+            None if cached && !s.file.is_file() => {
+                return self.say_error(format!(
+                    "{}: this copy of the evidence is no longer in the cache, and the session was \
+                     saved by a version that did not note which evidence it is. Open the evidence, \
+                     then load the session again.",
+                    s.file.display()
+                ));
+            }
+            _ => {}
+        }
         // The session is of a table: a log that was opened as text must not
         // become a new timeline without its tags.
-        self.open_plain(s.file.clone());
-        if let Some(t) = self.tabs.iter_mut().find(|t| t.path == s.file) {
+        if !self.open_table(&s.file, s.dialect) {
+            return;
+        }
+        match &s.source {
+            Some(src) => {
+                for p in &src.inputs {
+                    self.settings.add_recent(p.clone());
+                }
+            }
+            None => self.settings.add_recent(s.file.clone()),
+        }
+        self.settings.save();
+        // Open already, and split another way.
+        if let Some(d) = s.dialect
+            && let Some(t) = self.tabs.get(self.active)
+            && (t.table.dialect.header, t.table.dialect.delim) != (d.header, d.delim)
+        {
+            self.reopen_as(self.active, d);
+        }
+        if cached && s.source.is_none() && self.tabs[self.active].inputs.is_empty() {
+            self.say_warning(
+                "This session was saved by a version that did not note which evidence the file \
+                 comes from: exports into the evidence are not refused. Open the evidence, then \
+                 load the session and save it again."
+                    .into(),
+            );
+        }
+        self.restore(s, &s.file);
+    }
+
+    /// The CSV of the session is gone from the cache: makes it again.
+    fn convert_again(&mut self, s: &session::Session, src: &session::Source) {
+        if let Some(p) = src.inputs.iter().find(|p| !p.exists()) {
+            return self.say_error(format!(
+                "{}: not found. The session is of this evidence, which has to be read again: put \
+                 it back at this place, then load the session.",
+                p.display()
+            ));
+        }
+        let mut c = Conversion::spawn(src.opened_by, src.inputs.clone(), &self.cache_dir);
+        c.session = Some(Box::new(s.clone()));
+        self.conversions.push(c);
+    }
+
+    fn restore_converted(&mut self, c: &Conversion, all: Vec<Converted>) {
+        let Some((s, src)) = c
+            .session
+            .as_ref()
+            .and_then(|s| Some((s, s.source.as_ref()?)))
+        else {
+            return;
+        };
+        let both = all.len() > 1;
+        match all.into_iter().find(|d| d.reader == src.reader) {
+            Some(done) => {
+                let csv = done.csv.clone();
+                self.open_converted(c, done, both);
+                self.restore(s, &csv);
+            }
+            None => self.say_error(format!(
+                "{}: the evidence no longer holds what the session is of",
+                src.evidence
+            )),
+        }
+    }
+
+    /// Applies a session to the tab of `path`.
+    fn restore(&mut self, s: &session::Session, path: &Path) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.path == path) {
+            if let Some(src) = &s.source {
+                t.origin = Some((src.name.clone(), src.evidence.clone()));
+                t.inputs = src.inputs.clone();
+                t.readers = Some((src.opened_by, src.reader));
+            }
             let warn = session::apply(t, s);
             if let Some(r) = &s.rules {
                 self.settings.coloring_rules = r.clone();
@@ -3654,13 +3798,20 @@ impl App {
                 self.settings.save();
             }
             if !warn.is_empty() {
-                self.warning = Some(warn.join("\n"));
+                self.say_warning(format!(
+                    "Session of {}:\n{}",
+                    file_label(path),
+                    warn.join("\n")
+                ));
             }
         }
     }
 
     fn export_forhunt_ids(&mut self) {
-        let Some(t) = self.tab_ref() else { return };
+        let Some(t) = self.tab() else { return };
+        if !t.disk_allows("Not exported") {
+            return;
+        }
         let Some(c) = forhunt_col(t) else { return };
         if t.tags.is_empty() {
             self.error = Some("No tagged rows".into());
@@ -3668,13 +3819,21 @@ impl App {
         }
         let mut out = String::new();
         for (&r, note) in &t.tags {
-            if let Ok(f) = t.table.row_fields(r as u64) {
-                let id = f.get(c).cloned().unwrap_or_default();
-                if note.is_empty() {
-                    out.push_str(&format!("{id}\n"));
-                } else {
-                    out.push_str(&format!("{id}\t{}\n", note.replace(['\n', '\t'], " ")));
+            let f = match t.table.row_fields(r as u64) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.error = Some(format!(
+                        "Nothing exported: row {} cannot be read: {e}",
+                        fmt_n(r as u64 + 1)
+                    ));
+                    return;
                 }
+            };
+            let id = f.get(c).cloned().unwrap_or_default();
+            if note.is_empty() {
+                out.push_str(&format!("{id}\n"));
+            } else {
+                out.push_str(&format!("{id}\t{}\n", note.replace(['\n', '\t'], " ")));
             }
         }
         if let Some(p) = rfd::FileDialog::new()
@@ -4302,6 +4461,15 @@ pub fn plural(n: u64, what: &str) -> String {
     format!("{} {what}{}", fmt_n(n), if n == 1 { "" } else { "s" })
 }
 
+/// Adds a message to a box, unless it is there already.
+fn add_text(to: &mut Option<String>, text: String) {
+    match to {
+        Some(t) if t.contains(&text) => {}
+        Some(t) => *t = format!("{t}\n\n{text}"),
+        None => *to = Some(text),
+    }
+}
+
 /// File name, then its folder: recent files are told apart by both.
 fn file_label(p: &Path) -> String {
     match (p.file_name(), p.parent().and_then(Path::file_name)) {
@@ -4697,6 +4865,9 @@ impl eframe::App for App {
             t.groups.new_sort = self.settings.group_sort;
             running |= crate::dupes::poll(t, self.settings.query_case_sensitive);
             clips.extend(t.clipboard.take());
+            if let Some(n) = t.notice.take() {
+                add_text(&mut self.warning, n);
+            }
         }
         for clip in clips {
             Self::put_clip(&mut self.html_clip, &ctx, clip);
@@ -4735,6 +4906,7 @@ impl eframe::App for App {
             let front = self.iocs_front();
             if !front {
                 egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+                self.changed_bar(ui);
             }
         }
         let front = self.iocs_front();

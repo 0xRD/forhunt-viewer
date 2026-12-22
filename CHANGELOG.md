@@ -1,5 +1,70 @@
 # Changelog
 
+## Unreleased
+
+Fixes from a review of the whole application. Logs and JSON files are read again
+the first time they are opened, and indexes are rebuilt.
+
+Evidence and sessions:
+
+- After loading a session of evidence or of a log, an export could overwrite the
+  evidence itself. A session now names its evidence: it is protected as when it was
+  opened, and it is read again if the cache was emptied. Sessions saved by older
+  versions cannot do this, and say so.
+- A session keeps the header and delimiter choice (tags moved to other rows
+  without it), warns when a tagged row no longer holds what it did, and names the
+  filters and sorts it cannot restore.
+- A file changed while it is open is reported, with a *Reopen* button. Copy and
+  export are refused if it was written over: the rows shown could mix old and new
+  content. A row that cannot be read shows empty cells and an error, not the
+  cells of another row.
+- An export that is cancelled or fails leaves the file it was replacing.
+
+Wrong rows or times:
+
+- A column of dates such as `03/04/2024` could be read month first when the
+  first day above 12 came after 10,000 rows. Version numbers (`6.1.7601`)
+  are no longer dates.
+- With the display zone UTC, a time written with another offset (`+02:00`) is
+  converted, as in the other zones.
+- `* >= time` in the query bar uses the display zone.
+- Filtering on a value with invalid UTF-8, or by a case-sensitive regex with a
+  long non-ASCII text, found nothing.
+- A sort of a file replaced on disk could give a wrong order. Changing a
+  date format while a sort was ending kept the old order.
+- Coloring rules look at the whole cell, not its first 4 KB, and `* not
+  contains x` colors the rows the filter would keep.
+- A cancelled search showed the count of the search before it.
+- Sigma: event ids written both `4624` and `04624` in a file are all tested.
+
+Logs:
+
+- Firewall, VPN and web logs: times, outcomes and addresses of several vendors
+  were missed or read wrong in some lines (FortiGate, Palo Alto, Check Point,
+  Cisco, CEF and others).
+- A log with NUL bytes (after a power cut, or at the end of an IIS log) is
+  recognised, and lines that start with `#` are rows unless they are a W3C header.
+- A cut JSON file opens with the records before the cut.
+- Files given twice, or inside a folder also given, are read once. A file
+  replaced by another of the same size and date is read again.
+- In a folder, one log that cannot be read no longer hides the others.
+
+IOCs:
+
+- Messages such as `[INFO] AzureAD\bob@example.com` gave wrong addresses.
+  Hosts after `\??\UNC\`, in `outside/198.51.100.7(443)`, in mixed case or
+  under rare domain endings were missed.
+
+Also:
+
+- Export and copy say when rows have more fields than the header, which are left
+  out, and *Copy column values* when it stops at 1,000,000. A blank row of a
+  one-column CSV is kept.
+- All the files that could not be opened, and all the notes, are listed.
+- Ctrl+T tags every row of a cell selection, and untags them when they all are
+  (rows with a note keep it).
+- Copy works after Esc; the detail pane follows a new delimiter.
+
 ## 0.13.0 (2026-12-22)
 
 - **Web server and proxy logs (beta)** open directly: IIS (W3C with any choice of

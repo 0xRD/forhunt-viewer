@@ -19,7 +19,7 @@ use crate::convert::{Converted, Job, Reader};
 use crate::netlog::{Counted, cell, decode, mtime, text_of};
 
 /// Part of the cache key: raise it when the reading or the columns change.
-const VERSION: &str = "1";
+const VERSION: &str = "2";
 
 /// Bytes read at once, and the most one record may have.
 const BLOCK: usize = 8 << 20;
@@ -193,6 +193,8 @@ pub fn run(
         h.update(&[0]);
         h.update(&m.len().to_le_bytes());
         h.update(&mtime(&m).as_nanos().to_le_bytes());
+        // Both can be those of an older version put back.
+        h.update(&crate::netlog::content(p)?);
     }
     let key = h.finalize().to_hex();
     let out_dir = dir.join(&key.as_str()[..16]);

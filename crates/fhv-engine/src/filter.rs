@@ -517,10 +517,16 @@ impl Compiled {
         )
     }
 
+    fn positive(&self) -> Option<Op> {
+        self.op.positive()
+    }
+}
+
+impl Op {
     /// The positive form of a negated operator (`not contains x` = all rows
     /// minus `contains x`).
-    fn positive(&self) -> Option<Op> {
-        Some(match &self.op {
+    pub fn positive(&self) -> Option<Op> {
+        Some(match self {
             Op::NotEquals(v) => Op::Equals(v.clone()),
             Op::NotContains(v) => Op::Contains(v.clone()),
             Op::NotIn(v) => Op::In(v.clone()),

@@ -11,6 +11,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Instant;
 
 use forhunt_core::artifact::ParseOptions;
+use serde::{Deserialize, Serialize};
 
 /// forhunt version linked in (part of the cache key: a new parser rewrites).
 pub const FORHUNT_VERSION: &str = "0.8.1";
@@ -35,7 +36,7 @@ pub fn is_evidence(path: &Path) -> bool {
 }
 
 /// Who read the files of a conversion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reader {
     /// Windows evidence.
     Forhunt,
@@ -69,6 +70,8 @@ pub struct Conversion {
     pub total: Arc<AtomicU64>,
     pub cancel: Arc<AtomicBool>,
     pub started: Instant,
+    /// A session waiting for the CSV, which was no longer in the cache.
+    pub session: Option<Box<crate::session::Session>>,
     rx: Receiver<Result<Vec<Converted>, String>>,
 }
 
@@ -93,7 +96,8 @@ impl Conversion {
         Conversion::spawn(reader, inputs, cache)
     }
 
-    fn spawn(reader: Reader, inputs: Vec<PathBuf>, cache: &Path) -> Conversion {
+    pub fn spawn(reader: Reader, inputs: Vec<PathBuf>, cache: &Path) -> Conversion {
+        let inputs = once(inputs);
         let label = label(&inputs);
         let evidence = evidence_arg(&inputs);
         let done = Arc::new(AtomicU64::new(0));
@@ -137,6 +141,7 @@ impl Conversion {
             total,
             cancel,
             started: Instant::now(),
+            session: None,
             rx,
         }
     }
@@ -155,6 +160,25 @@ impl Conversion {
         let t = self.total.load(Ordering::Relaxed);
         (t > 0).then(|| (self.done.load(Ordering::Relaxed) as f64 / t as f64).min(1.0) as f32)
     }
+}
+
+/// The inputs without those given twice, or inside a folder also given:
+/// their events would be there twice.
+fn once(inputs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let real: Vec<PathBuf> = inputs
+        .iter()
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    let again = |i: usize| {
+        let p = &real[i];
+        real[..i].contains(p) || real.iter().any(|d| d != p && p.starts_with(d))
+    };
+    let keep: Vec<bool> = (0..inputs.len()).map(|i| !again(i)).collect();
+    let mut keep = keep.into_iter();
+    inputs
+        .into_iter()
+        .filter(|_| keep.next().unwrap_or(true))
+        .collect()
 }
 
 /// Progress so far, its end, and whether to stop.
@@ -194,21 +218,28 @@ fn run_evidence(
     if (logs.is_empty() && cloud.is_empty() && json.is_empty()) || job.2.load(Ordering::Relaxed) {
         return first.map(|c| vec![c]);
     }
-    // Evidence forhunt could not read must not hide the logs.
-    let (mut out, failed) = match first {
-        Ok(c) => (vec![c], None),
-        Err(e) => (Vec::new(), (e != NOTHING).then_some(e)),
-    };
+    // What one reader could not read must not hide what the others did.
+    let mut all = vec![first];
     if !logs.is_empty() {
-        out.push(run_netlog(&logs, cache, label, job)?);
+        all.push(run_netlog(&logs, cache, label, job));
     }
     for (files, is_cloud) in [(cloud, true), (json, false)] {
         if !files.is_empty() {
-            out.push(run_json(&files, is_cloud, cache, label, job)?);
+            all.push(run_json(&files, is_cloud, cache, label, job));
         }
     }
-    if let Some(c) = out.first_mut() {
-        c.warnings.extend(failed);
+    let (mut out, mut failed) = (Vec::new(), Vec::new());
+    for r in all {
+        match r {
+            Ok(c) => out.push(c),
+            Err(e) if e == "cancelled" => return Err(e),
+            Err(e) if e == NOTHING => {}
+            Err(e) => failed.push(e),
+        }
+    }
+    match out.first_mut() {
+        Some(c) => c.warnings.extend(failed),
+        None => return Err(failed.join("\n")),
     }
     Ok(out)
 }

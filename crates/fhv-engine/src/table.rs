@@ -234,7 +234,7 @@ pub fn file_key(path: &Path) -> Result<String> {
 }
 
 /// What became of the input file since it was opened.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OnDisk {
     #[default]
     Same,

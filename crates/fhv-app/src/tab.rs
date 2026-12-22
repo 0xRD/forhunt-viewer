@@ -13,10 +13,11 @@ use fhv_engine::columns::Kind;
 use fhv_engine::filter::{Engine, Expr, Op, Pred, Target};
 use fhv_engine::sort::SortKey;
 use fhv_engine::view::{Query, View};
-use fhv_engine::{OpenOptions, Phase, Rows, Table};
+use fhv_engine::{OnDisk, OpenOptions, Phase, Rows, Table};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
+use crate::convert::Reader;
 use crate::grid::{GridSource, GridState};
 use crate::settings::RowNumMode;
 use crate::tz;
@@ -129,8 +130,10 @@ pub enum JobResult {
         Option<crate::groups::Outcome>,
     ),
     Hits(RoaringBitmap),
-    Exported(u64),
-    Text(String, u64),
+    /// Rows written, and how many of them have more fields than the header.
+    Exported(u64, u64),
+    /// Text, values in it, and values there were.
+    Text(String, u64, u64),
     /// A copy of the selection, and its status line.
     Clip(crate::copyfmt::Clip, String),
 }
@@ -145,6 +148,8 @@ pub struct Job {
     pub groups: Vec<fhv_engine::group::Level>,
     /// Sigma sort of a query job.
     sigma_sort: Option<(bool, usize)>,
+    /// [`Tab::kind_gen`] when it started.
+    kind_gen: u64,
 }
 
 /// (data row, number column) and the number shown.
@@ -157,6 +162,20 @@ pub struct Tab {
     /// For a CSV written by forhunt: the evidence files and folders it was
     /// parsed from. Nothing is ever written to them or inside them.
     pub inputs: Vec<PathBuf>,
+    /// Who converted `inputs`, and who wrote this CSV (a folder can give
+    /// several): what a session needs to convert them again.
+    pub readers: Option<(Reader, Reader)>,
+    /// The file on disk compared with the one that was opened, and when it
+    /// was last looked at.
+    pub disk: OnDisk,
+    disk_seen: Instant,
+    /// Something the app must tell in its warning box.
+    pub notice: Option<String>,
+    /// Tagged rows of a loaded session with the hash of what they held,
+    /// compared once the file is indexed.
+    pub tag_check: Vec<(u32, String)>,
+    /// Changes when a column is read another way.
+    kind_gen: u64,
     pub table: Arc<Table>,
     pub engine: Arc<Engine>,
     /// Column kinds were set by the analyst since the app last saved them
@@ -314,6 +333,12 @@ impl Tab {
             path: path.to_path_buf(),
             origin: None,
             inputs: Vec::new(),
+            readers: None,
+            disk: OnDisk::Same,
+            disk_seen: Instant::now(),
+            notice: None,
+            tag_check: Vec::new(),
+            kind_gen: 0,
             engine: Arc::new(Engine::new(table.clone())),
             table,
             loader: Some(rx),
@@ -455,6 +480,7 @@ impl Tab {
     /// detected). Filters, sorts and display follow it.
     pub fn set_kind(&mut self, c: usize, kind: Option<Kind>) {
         self.engine.set_kind(c, kind);
+        self.kind_gen += 1;
         self.rows_key = None;
         self.colors.invalidate();
         self.formats_changed = true;
@@ -495,24 +521,42 @@ impl Tab {
 
     /// Time / number columns with a range condition.
     fn range_columns(&self) -> Vec<usize> {
+        let in_query = self.query_range_columns();
         (0..self.filters.len())
             .filter(|&c| {
+                if in_query.contains(&c) {
+                    return true;
+                }
                 if self.around.as_ref().is_some_and(|a| a.col == c) {
                     return true;
                 }
-                !matches!(self.kind(c), Kind::Text)
-                    && self.filters[c].conds.iter().any(|o| {
-                        let o = match o {
-                            Op::Not(x) => &**x,
-                            o => o,
-                        };
-                        matches!(
-                            o,
-                            Op::Gt(_) | Op::Ge(_) | Op::Lt(_) | Op::Le(_) | Op::Between(..)
-                        )
-                    })
+                !matches!(self.kind(c), Kind::Text) && self.filters[c].conds.iter().any(is_range)
             })
             .collect()
+    }
+
+    /// Those of the part of the query no column filter holds.
+    pub fn query_range_columns(&self) -> Vec<usize> {
+        fn walk(e: &Expr, out: &mut Vec<usize>) {
+            match e {
+                Expr::And(xs) | Expr::Or(xs) => xs.iter().for_each(|x| walk(x, out)),
+                Expr::Not(x) => walk(x, out),
+                Expr::Pred(Pred {
+                    target: Target::Column(c),
+                    op,
+                    ..
+                }) if is_range(op) => out.push(*c),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(e) = &self.query.residual {
+            walk(e, &mut out);
+        }
+        out.retain(|&c| !matches!(self.kind(c), Kind::Text));
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     pub fn tag_set(&self) -> RoaringBitmap {
@@ -647,6 +691,7 @@ impl Tab {
             query,
             groups: Vec::new(),
             sigma_sort: None,
+            kind_gen: self.kind_gen,
         });
     }
 
@@ -717,18 +762,11 @@ impl Tab {
         let view = self.view.clone();
         self.spawn(JobKind::Export(path), None, move || {
             let rows = pick(&view);
-            let f = std::fs::File::create(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-            let mut w = std::io::BufWriter::with_capacity(4 << 20, f);
-            let n = match fhv_engine::export::export(&t, &rows, &cols, fmt, &mut w) {
-                Ok(n) => n,
-                Err(e) => {
-                    // No half-written export left behind (cancel or error).
-                    drop(w);
-                    let _ = std::fs::remove_file(&p);
-                    return Err(e.to_string());
-                }
-            };
-            Ok(JobResult::Exported(n))
+            let (n, longer) = write_whole(&p, |w| {
+                fhv_engine::export::export_counted(&t, &rows, &cols, fmt, w)
+                    .map_err(|e| e.to_string())
+            })?;
+            Ok(JobResult::Exported(n, longer))
         });
     }
 
@@ -736,6 +774,9 @@ impl Tab {
     /// shown (not a typing pause, not a failed or cancelled query); else
     /// says why `what` did not happen.
     fn view_is_current(&mut self, what: &str) -> bool {
+        if !self.disk_allows(what) {
+            return false;
+        }
         if self.pending
             || self.last_query.as_ref() != Some(&self.query())
             || self.sigma_sorted != self.sigma_sort_key()
@@ -750,6 +791,24 @@ impl Tab {
         true
     }
 
+    /// Looks at the file again. False, and says so, when it was written
+    /// over since it was opened: what is read now is not what was indexed.
+    pub fn disk_allows(&mut self, what: &str) -> bool {
+        self.look_at_disk();
+        if self.disk == OnDisk::Changed {
+            self.status = Some(format!(
+                "{what}: the file was changed after it was opened; reopen it first"
+            ));
+        }
+        self.disk != OnDisk::Changed
+    }
+
+    fn look_at_disk(&mut self) {
+        self.disk_seen = Instant::now();
+        // What happened to it stays true until it is opened again.
+        self.disk = self.disk.max(self.table.on_disk());
+    }
+
     /// Copies the values of file column `c` in the view (first 1 M rows),
     /// one per line, in the background.
     pub fn start_copy_column(&mut self, c: usize) {
@@ -762,6 +821,7 @@ impl Tab {
         }
         const MAX: usize = 1_000_000;
         let rows: Vec<u32> = self.view.iter().take(MAX).collect();
+        let all = self.view.len();
         let t = self.table.clone();
         self.spawn(JobKind::CopyColumn, None, move || {
             let mut out = String::new();
@@ -777,7 +837,7 @@ impl Tab {
                     out.push('\n');
                 }
             }
-            Ok(JobResult::Text(out, rows.len() as u64))
+            Ok(JobResult::Text(out, rows.len() as u64, all))
         });
     }
 
@@ -785,6 +845,9 @@ impl Tab {
         let engine = self.engine.clone();
         let needle = self.search.clone();
         self.hits_for = needle.clone();
+        // Those of another text say nothing about this one.
+        self.search_hits = None;
+        self.update_hits();
         self.sigma.update_find(&needle);
         let sigma = self.sigma.find_rows(&needle);
         self.spawn(JobKind::Search, None, move || {
@@ -814,6 +877,9 @@ impl Tab {
             self.requery();
         }
         self.fit_times(false);
+        if self.disk_seen.elapsed().as_secs() >= 2 {
+            self.look_at_disk();
+        }
         if let Some(rx) = &self.loader {
             match rx.try_recv() {
                 Ok(r) => {
@@ -852,6 +918,15 @@ impl Tab {
                     let ms = job
                         .as_ref()
                         .map(|j| j.started.elapsed().as_secs_f64() * 1e3);
+                    // Esc was for this job: what reads the table next must
+                    // not stop at once.
+                    self.table.progress.reset_cancel();
+                    // Computed while a column was read another way: the
+                    // query waiting gives the right rows.
+                    let stale = job.as_ref().is_some_and(|j| {
+                        matches!(j.kind, JobKind::Query) && j.kind_gen != self.kind_gen
+                    });
+                    let r = if stale { Err("cancelled".into()) } else { r };
                     match r {
                         Ok(JobResult::View(v, counts, grouped)) => {
                             self.excluded = counts.into_iter().collect();
@@ -908,30 +983,53 @@ impl Tab {
                             self.update_hits();
                             self.status = None;
                         }
-                        Ok(JobResult::Text(text, n)) => {
-                            self.status =
-                                Some(format!("Copied {}", crate::app::plural(n, "value")));
+                        Ok(JobResult::Text(text, n, all)) => {
+                            self.status = Some(if n < all {
+                                format!(
+                                    "Copied only the first {} of {}: export the column for the rest",
+                                    crate::app::fmt_n(n),
+                                    crate::app::plural(all, "value")
+                                )
+                            } else {
+                                format!("Copied {}", crate::app::plural(n, "value"))
+                            });
                             self.clipboard = Some(crate::copyfmt::Clip::text(text));
                         }
                         Ok(JobResult::Clip(clip, status)) => {
                             self.status = Some(status);
                             self.clipboard = Some(clip);
                         }
-                        Ok(JobResult::Exported(n)) => {
+                        Ok(JobResult::Exported(n, longer)) => {
                             self.status = Some(format!(
-                                "Exported {} in {:.1} s",
+                                "Exported {} in {:.1} s{}",
                                 crate::app::plural(n, "row"),
-                                ms.unwrap_or(0.0) / 1e3
+                                ms.unwrap_or(0.0) / 1e3,
+                                left_out(longer)
                             ));
                         }
                         // Superseded by newer input: nothing to report.
                         Err(e) if e == "cancelled" => {
-                            if !self.pending && self.hits_for == self.search {
-                                self.place = None;
-                                self.status = Some(
-                                    "Cancelled: the rows shown are those of the previous filter / sort".into(),
-                                );
-                            }
+                            let query = !self.pending && self.hits_for == self.search;
+                            self.status = match job.map(|j| j.kind) {
+                                Some(JobKind::Query) if query => {
+                                    self.place = None;
+                                    Some(
+                                        "Cancelled: the rows shown are those of the previous \
+                                         filter / sort"
+                                            .into(),
+                                    )
+                                }
+                                Some(JobKind::Search) if self.hits_for == self.search => {
+                                    Some("Search cancelled: its matches are not counted".into())
+                                }
+                                Some(JobKind::Export(p)) => {
+                                    Some(format!("Export cancelled: {} not written", p.display()))
+                                }
+                                Some(JobKind::CopyCells | JobKind::CopyColumn) => {
+                                    Some("Copy cancelled: the clipboard has not changed".into())
+                                }
+                                _ => self.status.take(),
+                            };
                         }
                         Err(e) => self.status = Some(format!("Error: {e}")),
                     }
@@ -939,6 +1037,10 @@ impl Tab {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.job = None,
                 Err(_) => {}
             }
+        }
+        if self.ready() && !self.tag_check.is_empty() {
+            let check = std::mem::take(&mut self.tag_check);
+            self.notice = crate::session::check_tags(self, &check);
         }
         if self.ready() && self.around_wanted.is_some() {
             crate::around::restore(self);
@@ -1361,7 +1463,8 @@ impl Tab {
         }
     }
 
-    /// Tags the rows at the given display positions (at most 1 M).
+    /// Tags the rows at the given display positions (at most 1 M), or
+    /// untags them when they all are.
     pub fn tag_positions(&mut self, positions: &[Range<u64>]) {
         const MAX: usize = 1_000_000;
         let lines = self.groups.lines.clone();
@@ -1376,14 +1479,37 @@ impl Tab {
             self.status = Some("Not tagged: more than 1,000,000 rows selected".into());
             return;
         }
-        for &r in &rows {
-            self.tags.entry(r).or_default();
-        }
         self.tags_unsaved = true;
-        self.status = Some(format!(
-            "Tagged {}",
-            crate::app::plural(rows.len() as u64, "row")
-        ));
+        // All tagged: the same key takes the tags off. A note is not
+        // dropped with others, only on its own row.
+        if !rows.is_empty() && rows.iter().all(|r| self.tags.contains_key(r)) {
+            let had = self.tags.len();
+            if let [r] = rows[..] {
+                self.tags.remove(&r);
+            } else {
+                let rows: RoaringBitmap = rows.iter().copied().collect();
+                self.tags
+                    .retain(|r, note| !note.is_empty() || !rows.contains(*r));
+            }
+            let gone = had - self.tags.len();
+            let kept = rows.len().saturating_sub(gone);
+            let mut s = format!("Untagged {}", crate::app::plural(gone as u64, "row"));
+            if rows.len() > 1 && kept > 0 {
+                s += &format!(
+                    "; {} with a note kept: untag them one by one",
+                    crate::app::fmt_n(kept as u64)
+                );
+            }
+            self.status = Some(s);
+        } else {
+            for &r in &rows {
+                self.tags.entry(r).or_default();
+            }
+            self.status = Some(format!(
+                "Tagged {}",
+                crate::app::plural(rows.len() as u64, "row")
+            ));
+        }
         self.rows_key = None;
         if self.tagged_only {
             self.requery();
@@ -1693,20 +1819,22 @@ impl GridSource for TabSource<'_> {
         } else {
             tab.table.read_row_list(first, &ids, &mut tab.rows)
         };
-        if r.is_err() {
+        if let Err(e) = r {
+            // Their cells are empty, not those of other rows.
+            tab.status = Some(format!("Error: these rows cannot be read: {e}"));
+            crate::rules::paint(tab, first..first);
+            crate::sigma::paint(tab, first, &[]);
             return;
         }
         let rows = first..first + ids.len() as u64;
         // Rules and duplicate counts look at the file's text.
         crate::rules::paint(tab, rows.clone());
         crate::sigma::paint(tab, first, &ids);
-        // Display time zone for time columns, and parsed times of columns
-        // whose cells are not the instant as written (epoch numbers...).
+        // Display time zone for time columns, and parsed times of cells
+        // that are not the UTC time as written (epoch numbers, offsets).
         if tab.table.column_index().is_some() {
             for c in 0..tab.table.columns.len() {
-                if let Kind::Time(f) = tab.engine.kind(c)
-                    && (!self.tz.is_utc() || f.rewrites())
-                {
+                if let Kind::Time(f) = tab.engine.kind(c) {
                     for p in rows.clone() {
                         if let Some(cell) = tab.rows.cell_mut(p, c)
                             && let Some(v) = self.tz.convert(cell, f)
@@ -1851,6 +1979,50 @@ impl TabSource<'_> {
             .slots
             .get(line.checked_sub(self.tab.slots_first)? as usize)?
     }
+}
+
+fn is_range(o: &Op) -> bool {
+    match o {
+        Op::Not(x) => is_range(x),
+        o => matches!(
+            o,
+            Op::Gt(_) | Op::Ge(_) | Op::Lt(_) | Op::Le(_) | Op::Between(..)
+        ),
+    }
+}
+
+/// End of the status line of a copy or an export: rows with more fields
+/// than the header have some no column shows.
+pub fn left_out(longer: u64) -> String {
+    match longer {
+        0 => String::new(),
+        n => format!(
+            "; {} with more fields than the header: the extra ones are left out",
+            crate::app::plural(n, "row")
+        ),
+    }
+}
+
+/// Writes a file under another name beside it, then gives it its name: a
+/// cancel or an error leaves what was there.
+fn write_whole<T>(
+    path: &Path,
+    write: impl FnOnce(&mut dyn std::io::Write) -> Result<T, String>,
+) -> Result<T, String> {
+    use std::io::Write;
+    let at = |e: std::io::Error| format!("{}: {e}", path.display());
+    // Through a link: the file it names.
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let f = std::fs::File::create(&tmp).map_err(at)?;
+    let mut w = std::io::BufWriter::with_capacity(4 << 20, f);
+    let done = write(&mut w).and_then(|n| w.flush().map_err(at).map(|()| n));
+    drop(w);
+    done.and_then(|n| std::fs::rename(&tmp, &path).map_err(at).map(|()| n))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// Inserts `c` after the last of `before` in `order` (first if none).

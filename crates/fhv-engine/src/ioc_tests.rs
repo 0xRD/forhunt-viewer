@@ -557,12 +557,24 @@ fn hosts_after_unc_and_interface_names() {
     );
 }
 
-/// In a field that holds hosts, neither the case nor a suffix this build
-/// does not know hides a name.
+/// In a field that holds a host, the name is one whatever its case and
+/// suffix: a miss there is a lost lead.
 #[test]
-fn a_host_field_lists_odd_names() {
-    assert_eq!(find("QueryName", "wWw.eViL.CoM"), ["Domain www.evil.com"]);
-    assert_eq!(find("QueryName", "evil.autos"), ["Domain evil.autos"]);
+fn hosts_by_their_field() {
+    for n in [
+        "Evil.Com",
+        "eViL.CoM",
+        "c2.Evil.Zip",
+        "evil.bmw",
+        "x.newtld",
+    ] {
+        let want = format!("Domain {}", n.to_lowercase());
+        assert_eq!(find("QueryName", n), [want], "{n}");
+    }
     assert!(find("QueryName", "setup.exe").is_empty());
-    assert!(find("Details", "System.Net").is_empty());
+    // Free text keeps its caution.
+    assert!(find("", "System.Net and evil.bmw and x.newtld").is_empty());
+    // Delegated, if not listed for free text: public.
+    assert_eq!(internal(Kind::Domain, "evil.bmw"), None);
+    assert!(internal(Kind::Domain, "x.newtld").is_some());
 }

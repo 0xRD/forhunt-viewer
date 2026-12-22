@@ -110,6 +110,10 @@ const STATS_ROWS: u64 = 10_000;
 /// Delimited text: a cell is quoted (quotes doubled) when it holds the
 /// delimiter, a quote, CR or LF, as RFC 4180 and spreadsheets expect.
 pub(crate) fn delimited(out: &mut String, delim: char, cells: &[String], eol: &str) {
+    // An empty line is no record of a CSV with one column.
+    if delim != '\t' && cells.len() == 1 && cells[0].is_empty() {
+        out.push_str("\"\"");
+    }
     for (i, v) in cells.iter().enumerate() {
         if i > 0 {
             out.push(delim);
@@ -195,7 +199,10 @@ fn md_cell(v: &str) -> String {
     let mut out = String::with_capacity(v.len());
     for c in v.chars() {
         // Evidence is full of these: `<user>` would vanish once rendered.
-        if matches!(c, '\\' | '|' | '`' | '*' | '_' | '<' | '>' | '[' | ']') {
+        if matches!(
+            c,
+            '\\' | '|' | '`' | '*' | '_' | '<' | '>' | '[' | ']' | '&'
+        ) {
             out.push('\\');
         }
         out.push(c);
@@ -400,6 +407,9 @@ impl Plan {
     }
 }
 
+/// Rows, their colors, and how many have more fields than the header.
+type ReadRows = (Vec<Vec<String>>, Vec<RowPaint>, u64);
+
 /// Reads what a plan needs from the tab, off the UI thread if need be.
 #[derive(Clone)]
 struct Reader {
@@ -456,13 +466,14 @@ impl Reader {
 
     /// The rows of the plan, in order, and their rule colors when there is
     /// a styler. Cancellable.
-    fn read(&self, plan: &Plan) -> Result<(Vec<Vec<String>>, Vec<RowPaint>), String> {
+    fn read(&self, plan: &Plan) -> Result<ReadRows, String> {
         let positions = plan.rows.iter().flat_map(|r| r.clone());
         let mut out = Vec::with_capacity(plan.row_count().min(1 << 20) as usize);
         let mut paints = Vec::new();
         let mut buf = fhv_engine::Rows::default();
         let mut chunk: Vec<(u64, u32)> = Vec::with_capacity(4096);
         let ncols = self.table.columns.len();
+        let mut longer = 0;
         let mut flush = |chunk: &mut Vec<(u64, u32)>| -> Result<(), String> {
             if self.table.progress.cancelled() {
                 return Err("cancelled".into());
@@ -471,6 +482,7 @@ impl Reader {
             self.table
                 .read_row_list(0, &ids, &mut buf)
                 .map_err(|e| e.to_string())?;
+            longer += buf.nfields.iter().filter(|&&n| n as usize > ncols).count() as u64;
             for (k, &(p, r)) in chunk.iter().enumerate() {
                 let picked = |dc: usize| plan.mask.as_ref().is_none_or(|m| m.contains((p, dc)));
                 let row = plan
@@ -535,7 +547,7 @@ impl Reader {
         if !chunk.is_empty() {
             flush(&mut chunk)?;
         }
-        Ok((out, paints))
+        Ok((out, paints, longer))
     }
 }
 
@@ -599,6 +611,9 @@ pub fn copy(
         t.status = Some("Nothing selected".into());
         return None;
     };
+    if !t.disk_allows("Not copied") {
+        return None;
+    }
     if fmt.is_none() && p.mask.is_none() && p.cells() == 1 {
         return single_cell(t).map(Clip::text);
     }
@@ -643,10 +658,13 @@ pub fn copy(
             Clip::text(render(fmt, csv_delim, &names, &rows, p.headers))
         }
     };
+    // Some cells of a row say nothing about the rest of it.
+    let rows_picked = t.grid.rows_active && !t.grid.rows.set.is_empty();
+    let whole_rows = move |longer: u64| crate::tab::left_out(if rows_picked { longer } else { 0 });
     if p.row_count() as usize <= SYNC_ROWS {
         return match rd.read(&p) {
-            Ok((rows, paints)) => {
-                t.status = Some(status);
+            Ok((rows, paints, longer)) => {
+                t.status = Some(status + &whole_rows(longer));
                 Some(build(rows, paints))
             }
             Err(e) => {
@@ -661,7 +679,8 @@ pub fn copy(
     }
     t.table.progress.reset_cancel();
     t.spawn(JobKind::CopyCells, None, move || {
-        let (rows, paints) = rd.read(&p)?;
+        let (rows, paints, longer) = rd.read(&p)?;
+        let status = status + &whole_rows(longer);
         Ok(JobResult::Clip(build(rows, paints), status))
     });
     None
@@ -723,7 +742,7 @@ pub fn summary(t: &mut Tab) -> Option<String> {
         let stats = (p.row_count() <= STATS_ROWS)
             .then(|| Reader::new(t).read(&p).ok())
             .flatten()
-            .map(|(rows, _)| {
+            .map(|(rows, ..)| {
                 let nums = rows
                     .iter()
                     .flatten()

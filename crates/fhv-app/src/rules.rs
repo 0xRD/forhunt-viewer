@@ -197,6 +197,12 @@ fn compile_node(e: &Expr, kind: &dyn Fn(usize) -> Kind, ncols: usize) -> Result<
                 Op::Not(x) => ((**x).clone(), true),
                 o => (o.clone(), false),
             };
+            // "No column contains x", as the filters have it, not "a column
+            // does not".
+            let (op, neg) = match op.positive().filter(|_| *target == Target::Any) {
+                Some(p) => (p, !neg),
+                None => (op, neg),
+            };
             let err = |e: fhv_engine::Error| e.to_string();
             match target {
                 Target::Column(c) => Node::Leaf(Leaf {
@@ -326,6 +332,7 @@ pub fn paint(t: &mut Tab, rows: Range<u64>) {
         colors,
         dupes,
         rows: cells_src,
+        table,
         ..
     } = t;
     let compiled = colors.compiled.as_ref();
@@ -360,7 +367,19 @@ pub fn paint(t: &mut Tab, rows: Range<u64>) {
         let cells: Vec<&str> = (0..ncols).map(|c| cells_src.cell(pos, c)).collect();
         let cell_rule = &mut p.cell[k * ncols..(k + 1) * ncols];
         if let Some(cr) = compiled.filter(|_| has_rules) {
-            eval(cr, &cells, &mut hits, &mut p.row[k], cell_rule);
+            // The grid cuts long cells; a rule looks at all of them.
+            let cut = cells.iter().any(|v| v.len() + 4 > cells_src.max_cell);
+            let whole = cells_src
+                .id(k)
+                .filter(|_| cut)
+                .and_then(|r| table.row_fields(r as u64).ok());
+            let whole: Option<Vec<&str>> = whole.as_ref().map(|f| {
+                (0..ncols)
+                    .map(|c| f.get(c).map_or("", String::as_str))
+                    .collect()
+            });
+            let cells = whole.as_ref().unwrap_or(&cells);
+            eval(cr, cells, &mut hits, &mut p.row[k], cell_rule);
         }
         for (c, cnt, _) in &counts {
             if *c < ncols {

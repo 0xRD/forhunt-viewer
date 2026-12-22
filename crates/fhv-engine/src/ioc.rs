@@ -126,7 +126,7 @@ fn host_scope(host: &str) -> Option<&'static str> {
     match host.rsplit_once('.') {
         None => Some("single name, not a public host"),
         Some((_, t)) if tld::internal(t) => Some("internal name"),
-        Some((_, t)) if !tld::known(t) => Some("not a known public suffix"),
+        Some((_, t)) if !tld::delegated(t) => Some("not a known public suffix"),
         Some(_) => None,
     }
 }
@@ -648,11 +648,15 @@ impl Extractor {
         let Some((_, suffix)) = s.rsplit_once('.') else {
             return false;
         };
-        if !name_ok(s) {
-            return false;
-        }
         let before = l.checked_sub(1).map(|i| b[i]);
         let mail = before == Some(b'@');
+        // A host by its place: a host column, an address, a defanged name.
+        let sure = mail || defanged || column == Hint::Host;
+        // `System.Net`, `Microsoft.PowerShell.Security`: namespaces.
+        let caps = suffix.bytes().filter(u8::is_ascii_uppercase).count();
+        if !sure && caps != 0 && caps != suffix.len() || !name_ok(s) {
+            return false;
+        }
         // `$item.name`, `obj.id(...)`, the local part of an address.
         if matches!(before, Some(b'$' | b'%')) || matches!(b.get(r), Some(b'(' | b'@')) {
             return false;
@@ -670,12 +674,6 @@ impl Extractor {
         } else {
             context(&b[..l], column)
         };
-        // `System.Net`, `Microsoft.PowerShell.Security`: namespaces, but
-        // `wWw.eViL.CoM` in a host field is a host.
-        let caps = suffix.bytes().filter(u8::is_ascii_uppercase).count();
-        if h != Hint::Host && caps != 0 && caps != suffix.len() {
-            return false;
-        }
         let s = self.lower(s);
         let suffix = s.rsplit('.').next().unwrap_or("");
         let labels = s.split('.').count();
@@ -683,9 +681,9 @@ impl Extractor {
         if h == Hint::Host {
             // `dc01.contoso.priv`, a new public suffix: listed, and marked
             // as not known to be public. Files keep their extension.
-            return tld::known(suffix)
+            return tld::delegated(suffix)
                 || tld::internal(suffix)
-                || !EXTENSIONS.contains(&suffix) && suffix.len() <= 24;
+                || (sure || labels > 2) && !EXTENSIONS.contains(&suffix) && suffix.len() <= 24;
         }
         if tld::internal(suffix) {
             return labels > 2 || !matches!(suffix, "test" | "example" | "invalid" | "home");

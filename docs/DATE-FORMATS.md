@@ -177,7 +177,8 @@ machine in Paris.
   13:05 UTC (CET is UTC+1 in March), and shown as 13:05 with the display
   zone UTC, or 14:05 with the display zone Europe/Paris.
 - A value with an offset (`2024-03-01T14:05:00+01:00`) or an epoch number
-  is always the same instant: the column zone never shifts it.
+  is always the same instant: the column zone never shifts it. It is shown in
+  the display zone, UTC included: 13:05 for this one.
 
 ## Dates in filters and queries
 
