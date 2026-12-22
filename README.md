@@ -12,13 +12,18 @@ It is the graphical companion of
 - **Evidence, parsed for you**: `.evtx`, `$MFT`, `$J`, prefetch, registry
   hives, `.ost` / `.pst`, or a whole collection folder, merged into one
   timeline.
-- **Firewall and VPN logs** of [16 vendors](#supported-firewalls-and-vpns):
+- **Firewall and VPN logs** of [16 vendors](#supported-firewalls-and-vpns-beta), in beta:
   Palo Alto, Fortinet, Cisco, Check Point, Juniper, Sophos and more. Drop the
   log as it is, `.gz` included.
 - **CSV / TSV**: forhunt, Eric Zimmerman's tools (EvtxECmd, MFTECmd...),
   Hayabusa, plaso, or anything else.
 
-## Supported firewalls and VPNs
+## Supported firewalls and VPNs (beta)
+
+> **Beta.** Checked against public samples, not yet against many real
+> networks. If a log is read wrong or not at all,
+> [open an issue](https://github.com/0xRD/forhunt-viewer/issues/new) with the
+> vendor, the version and an anonymised line (no real address, name or user).
 
 | Vendor | Products | Formats | VPN |
 |---|---|---|---|

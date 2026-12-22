@@ -541,3 +541,111 @@ fn survives_damage() {
         }
     }
 }
+
+/// Variants met in public samples after the first version.
+#[test]
+fn more_variants() {
+    let ok = |l: &str, p: Product, want: &[(F, &str)]| {
+        let r = parse(l).unwrap_or_else(|| panic!("not read: {l}"));
+        assert_eq!(r.product, p, "{l}");
+        for (f, v) in want {
+            assert_eq!(r.get(*f), *v, "{} of {l}", f.name());
+        }
+    };
+    ok(
+        r#"2026-12-06T10:00:00+01:00 fw1 stormshield.network[12]: id=firewall sn=01234 time="2026-12-06 10:00:00" fw="192.0.2.254" src="192.0.2.5" dst="203.0.113.20" sport="1234" dport="443" type="filter" action="block""#,
+        Product::Stormshield,
+        &[
+            (F::SrcPort, "1234"),
+            (F::DstPort, "443"),
+            (F::Category, "traffic"),
+            (F::Outcome, "blocked"),
+        ],
+    );
+    ok(
+        r#"<134>Nov 11 10:00:02 mgmt CheckPoint[23]: [action:"Accept"; product:"VPN-1 & FireWall-1"; src:"192.0.2.30"; s_port:"40000"; dst:"198.51.100.80"; service:"443"; rule_name:"Web out"]"#,
+        Product::CheckPoint,
+        &[(F::Rule, "Web out"), (F::DstPort, "443")],
+    );
+    ok(
+        r#"<134>1 2026-03-02T10:15:30Z gw1 CheckPoint 26 - [relay@2620 action="Drop" ifdir="inbound" origin="192.0.2.1" product="VPN-1 & FireWall-1" src="203.0.113.7" dst="192.0.2.9"]"#,
+        Product::CheckPoint,
+        &[(F::SrcIp, "203.0.113.7"), (F::Outcome, "blocked")],
+    );
+    ok(
+        r"time=1772442930|hostname=gw1|product=Firewall|action=Drop|ifdir=inbound|origin=192.0.2.1|192.0.2.2|originsicname=CN\=gw1,O\=lab|src=203.0.113.7|dst=192.0.2.9|service=22|proto=6",
+        Product::CheckPoint,
+        &[
+            (F::Computer, "gw1"),
+            (F::SrcIp, "203.0.113.7"),
+            (F::DstPort, "22"),
+            (F::Protocol, "tcp"),
+            (F::Outcome, "blocked"),
+        ],
+    );
+    ok(
+        r#"<134>May  4 11:01:56 lb1 ASM:unit_hostname="lb1.example",management_ip_address="192.0.2.1",policy_name="/Common/web",request_status="blocked",ip_client="203.0.113.5",method="GET",date_time="2026-05-04 11:01:55",attack_type="SQL-Injection",src_port="56022",dest_port="443",dest_ip="192.0.2.3",uri="/login""#,
+        Product::F5BigIp,
+        &[
+            (F::Computer, "lb1.example"),
+            (F::SrcIp, "203.0.113.5"),
+            (F::DstIp, "192.0.2.3"),
+            (F::Threat, "SQL-Injection"),
+            (F::Url, "/login"),
+            (F::Outcome, "blocked"),
+            (F::Category, "threat"),
+        ],
+    );
+    ok(
+        r#"<134>Mar  2 10:15:30 srx1 RT_UTM: WEBFILTER_URL_PERMITTED: WebFilter: ACTION="URL Permitted" 192.0.2.1(62054)->203.0.113.1(443) CATEGORY="IT" URL=www.example.com OBJ=/ username N/A"#,
+        Product::JuniperSrx,
+        &[
+            (F::SrcIp, "192.0.2.1"),
+            (F::DstPort, "443"),
+            (F::Url, "www.example.com"),
+            (F::Outcome, "allowed"),
+        ],
+    );
+    ok(
+        "<134>Mar  2 10:15:30 srx1 RT_IDP: IDP_ATTACK_LOG_EVENT: IDP: at 1303673404, ANOMALY Attack log <198.51.100.1/48397->192.0.2.110/80> for TCP protocol by rule 3. attack: repeat=0, action=DROP, threat-severity=HIGH, name=HTTP:INVALID:VER, NAT <192.0.2.9:1->0.0.0.0:0>",
+        Product::JuniperSrx,
+        &[
+            (F::SrcIp, "198.51.100.1"),
+            (F::DstIp, "192.0.2.110"),
+            (F::Threat, "HTTP:INVALID:VER"),
+            (F::Outcome, "blocked"),
+        ],
+    );
+    ok(
+        "<134>1 2026-03-02T10:15:30Z vpn1 PulseSecure: - - - ive | 2026-03-02 10:15:29 | ADM100 | info | 192.0.2.1 |  | 198.51.100.21 | alice | Admins |  |  |  |  |  |  | Admin user 'alice' has accepted the EULA",
+        Product::Ivanti,
+        &[
+            (F::SrcIp, "198.51.100.21"),
+            (F::User, "alice"),
+            (F::MsgId, "ADM100"),
+            (F::Message, "Admin user 'alice' has accepted the EULA"),
+        ],
+    );
+    for (l, user) in [
+        (
+            r#"1,2026/02/24 22:06:06,0123,SYSTEM,globalprotect,0,2026/02/24 22:01:41,,globalprotectgateway-logout-succ,GW,0,0,general,informational,"GlobalProtect gateway user logout succeeded. User name: carol, Client OS version: Windows""#,
+            "carol",
+        ),
+        (
+            "1,2026/02/24 22:06:06,0123,SYSTEM,auth,0,2026/02/24 22:01:41,,auth-success,,0,0,general,informational,User admin logged in via Web from 198.51.100.7 using https",
+            "admin",
+        ),
+        (
+            "Aug 20 07:00:01 192.0.2.3 %ASA-6-303002: FTP connection from inside:192.0.2.29/3331 to outside:198.51.100.1/21, user bob Retrieved file a.pgp",
+            "bob",
+        ),
+        (
+            "Aug 20 07:00:01 192.0.2.3 %ASA-7-111009: User bob executed cmd: show run",
+            "bob",
+        ),
+    ] {
+        assert_eq!(parse(l).unwrap().get(F::User), user, "{l}");
+    }
+    let ios = "<189>50: sw1: Nov  5 2026 14:22:50.200 UTC: %SEC_LOGIN-5-LOGIN_SUCCESS: Login Success [user: admin] [Source: 192.0.2.17]";
+    assert_eq!(detect(ios), None);
+}

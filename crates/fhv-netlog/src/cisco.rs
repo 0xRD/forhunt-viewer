@@ -21,7 +21,7 @@ macro_rules! re {
 re! {
     // The number may miss in broken relays; `ASA-session-3-106102` has a class.
     TAG = r"%(ASA|FTD|PIX|FWSM|NGIPS)-(?:-|[a-z]+-)?(?:(\d)-)?(\d{6})\b:? ?";
-    MERAKI = r"(?:^|\s)(\d{10}\.\d+) (\S+) (flows|urls|events|firewall|vpn_firewall|cellular_firewall|bridge_anyconnect_client_vpn_firewall|ids-alerts|security_event|ip_flow_start|ip_flow_end|airmarshal_events|security_filtering_file_scanned|security_filtering_disposition_change|cli)\s";
+    MERAKI = r"(?:^|[\s>])(\d{10}\.\d+) (\S+) (flows|urls|events|firewall|vpn_firewall|cellular_firewall|bridge_anyconnect_client_vpn_firewall|ids-alerts|security_event|ip_flow_start|ip_flow_end|airmarshal_events|security_filtering_file_scanned|security_filtering_disposition_change|cli)\s";
 
     BUILT = r"^Built (?:(inbound|outbound) )?(\S+) (?:state-bypass )?connection (\d+) (?:for|from) ([^\s(]+)(?: ?\(([^)]*)\))?(?:\((.*?)\))? to ([^\s(]+)(?: ?\(([^)]*)\))?(?:\((.*?)\))?(?: \((.*)\))?\s*$";
     TEARDOWN = r"^Teardown (\S+) (?:state-bypass )?connection (\d+) (?:for|from) ([^\s(]+)(?:\((.*?)\))?(?: (\S+))? to ([^\s(]+)(?:\((.*?)\))?(?: (\S+))? duration\s+(\S+)(?: bytes (\d+))?(?: (.*))?$";
@@ -40,7 +40,7 @@ re! {
     ON_IF = r"on interface (\S+)";
 
     GROUP = r"(?i)\bGroup (?:= ([^,]*),|<([^>]*)>|(\S+) User\b)";
-    USER = r#"(?i)\b(?:user(?:name)? ?= ?([^,:)]+?)(?: ?[,:)]|\s*$)|user <([^>]*)>|user(?:name)? '([^']+)'|user "([^"]*)"|uname: ?([^\s,]+)|username:(\S+)|^Group [^<\s]\S* User ([^<\s]\S*) IP|user (\S+) did not|client user ([^\s,]+), IP|^DAP: User (.+?), Addr)"#;
+    USER = r#"(?i)\b(?:user(?:name)? ?= ?([^,:)]+?)(?: ?[,:)]|\s*$)|user <([^>]*)>|user(?:name)? '([^']+)'|user "([^"]*)"|uname: ?([^\s,]+)|username:(\S+)|^Group [^<\s]\S* User ([^<\s]\S*) IP|user (\S+) did not|client user ([^\s,]+), IP|^DAP: User (.+?), Addr|, user (\S+) (?:Retrieved|Stored) |request for user (\S+) :|^User (\S+) executed)"#;
     PEER = r"(?i)\b(?:IP = |IP <|IP |Addr |Remote:)(\S+)";
     // `inside:192.0.2.1(DOMAIN\user)`
     PAREN_USER = r"\(([^()\s\\]+\\[^()\s,]+)";
@@ -369,7 +369,7 @@ fn generic(r: &mut Record, msg: &str) {
         r.more("Group", [1, 2, 3].map(|i| m(&c, i)).concat().trim());
     }
     if let Some(c) = USER.captures(msg) {
-        let u = (1..=10).map(|i| m(&c, i)).find(|u| !u.is_empty());
+        let u = (1..=13).map(|i| m(&c, i)).find(|u| !u.is_empty());
         r.set(F::User, identity(u.unwrap_or("")));
     }
     let vpn = r.has(F::User)

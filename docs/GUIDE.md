@@ -363,7 +363,13 @@ version.
 
 ### Firewall and VPN logs
 
-The [supported vendors](../README.md#supported-firewalls-and-vpns) are
+**Beta**: checked against public samples, not yet against many real networks.
+If a log is read wrong or not at all,
+[open an issue](https://github.com/0xRD/forhunt-viewer/issues/new) with the
+vendor, the version and an anonymised line (no real address, name or user).
+The original line is always in `Raw`: check it before you conclude.
+
+The [supported vendors](../README.md#supported-firewalls-and-vpns-beta) are
 recognised by content, whatever the file name (`.gz` included), line by line:
 one syslog file may hold several devices. Files opened together become one
 timeline; an evidence folder gives one tab for the Windows evidence and one

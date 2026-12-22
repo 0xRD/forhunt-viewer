@@ -38,7 +38,7 @@ pub fn detect(line: &str) -> Option<Product> {
     if number && APM.is_match(line) {
         return Some(Product::F5BigIp);
     }
-    if line.contains("bigip_mgmt_ip=") {
+    if line.contains("bigip_mgmt_ip=") || is_asm(line) {
         return Some(Product::F5BigIp);
     }
     if line.contains("-PPE-") && NS.is_match(line) {
@@ -50,8 +50,14 @@ pub fn detect(line: &str) -> Option<Product> {
     None
 }
 
+/// The web application firewall's own pairs: `ASM:unit_hostname="a",...`.
+fn is_asm(line: &str) -> bool {
+    line.contains("ASM:")
+        && (line.contains("management_ip_address=") || line.contains("attack_type="))
+}
+
 const F5: &[(F, &[&str])] = &[
-    (F::Computer, &["hostname"]),
+    (F::Computer, &["hostname", "unit_hostname"]),
     (F::Action, &["action", "request_status"]),
     (F::SrcIp, &["source_ip", "src_ip", "ip_client", "client_ip"]),
     (F::SrcPort, &["source_port", "src_port", "client_port"]),
@@ -73,8 +79,8 @@ const F5: &[(F, &[&str])] = &[
 
 pub fn f5(line: &str, h: &Header) -> Option<Record> {
     let mut r = Record::new(Product::F5BigIp, h);
-    if line.contains("bigip_mgmt_ip=") {
-        let mut kv = text::pairs(line);
+    if line.contains("bigip_mgmt_ip=") || is_asm(line) {
+        let mut kv = text::pairs(line.split_once("ASM:").map_or(line, |(_, l)| l));
         if let Some((s, _)) = take(&mut kv, "date_time").as_deref().and_then(time::any) {
             r.stamp = Some(s);
         }

@@ -8,6 +8,12 @@ use regex::Regex;
 use crate::text::{self, Header, Pairs};
 use crate::{F, Product, Record, is_ip, outcome, peek, take, time};
 
+/// `node | time | number | severity | address | type | client | user | realm |
+/// ... | message`.
+static PULSE_TABLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(\S+) \| (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \| ([A-Z]{3}\d+) \| (\w+) \| ([^|]*) \| ([^|]*) \| ([^|]*) \| ([^|]*) \| ([^|]*) \|.*\| (.*)$").unwrap()
+});
+
 static PULSE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"- (?:(\S+) - )?\[([0-9a-fA-F.:]+)\] (.*?)\(([^)]*)\)\[([^\]]*)\] - (.*)$").unwrap()
 });
@@ -18,7 +24,7 @@ pub fn detect(line: &str) -> Option<Product> {
         if has(" vpn=") && (has(" realm=") || has(" ivs=") || has(" roles=")) {
             return Some(Product::Ivanti);
         }
-        if has("startime=") || has("logtype=") {
+        if has("startime=") || has("logtype=") || has("stormshield") {
             return Some(Product::Stormshield);
         }
         if has(" sn=") {
@@ -456,14 +462,14 @@ fn sophos_utm(r: &mut Record, kv: &mut Pairs, h: &Header) {
 
 const STORM: &[(F, &[&str])] = &[
     (F::Computer, &["fw"]),
-    (F::LogType, &["logtype"]),
+    (F::LogType, &["logtype", "type"]),
     (F::MsgId, &["alarmid"]),
     (F::Severity, &["pri"]),
     (F::Action, &["action"]),
     (F::SrcIp, &["src", "address"]),
-    (F::SrcPort, &["srcport"]),
+    (F::SrcPort, &["srcport", "sport"]),
     (F::DstIp, &["dst"]),
-    (F::DstPort, &["dstport"]),
+    (F::DstPort, &["dstport", "dport"]),
     (F::Protocol, &["ipproto"]),
     (F::Application, &["proto", "service"]),
     (F::User, &["user"]),
@@ -486,7 +492,10 @@ fn stormshield(r: &mut Record, kv: &mut Pairs) {
         s.offset = s.offset.or_else(|| time::zone(&zone));
         r.stamp = Some(s);
     }
-    let kind = peek(kv, "logtype").to_string();
+    let kind = match peek(kv, "logtype") {
+        "" => peek(kv, "type").to_string(),
+        k => k.to_string(),
+    };
     // The destination asked for, before the firewall's own translation.
     let (orig, port) = (take(kv, "origdst"), take(kv, "origdstport"));
     if let Some(o) = orig.filter(|o| is_ip(o) && *o != peek(kv, "dst")) {
@@ -562,6 +571,17 @@ pub fn ivanti(line: &str, h: &Header) -> Option<Record> {
         }
         r.map(&mut kv, IVANTI);
         r.rest(kv);
+    } else if let Some(c) = PULSE_TABLE.captures(line) {
+        r.stamp = time::iso(&c[2]).map(|(s, _)| s).or(r.stamp);
+        r.set(F::Computer, &c[1]);
+        r.set(F::MsgId, &c[3]);
+        r.set(F::Severity, &c[4]);
+        r.more("node", &c[5]);
+        r.set(F::LogType, &c[6]);
+        r.set(F::SrcIp, &c[7]);
+        r.set(F::User, &c[8]);
+        r.more("realm", &c[9]);
+        r.set(F::Message, &c[10]);
     } else {
         let c = PULSE.captures(line)?;
         // The appliance's local time, when the relay gave no offset.
@@ -614,4 +634,5 @@ pub fn ivanti(line: &str, h: &Header) -> Option<Record> {
 
 pub fn is_pulse(line: &str) -> bool {
     line.contains(")[") && PULSE.is_match(line)
+        || line.contains("PulseSecure: ") && PULSE_TABLE.is_match(line)
 }

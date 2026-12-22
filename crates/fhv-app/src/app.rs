@@ -40,6 +40,9 @@ const OPS: &[&str] = &[
     "between",
 ];
 
+/// Where to report a log that is read wrong.
+const ISSUES: &str = "https://github.com/0xRD/forhunt-viewer/issues/new";
+
 /// Start page: what can be opened.
 const FORMATS: [(&str, &str); 8] = [
     (
@@ -989,7 +992,7 @@ impl App {
         }
         widgets::menu_button(ui, "Open as", |ui| {
             let tip = "for a log that opened as plain text; lines no parser knows are kept";
-            if widgets::entry(ui, true, "Firewall / VPN log…", "", tip) {
+            if widgets::entry(ui, true, "Firewall / VPN log (beta)…", "", tip) {
                 self.open_as_dialog(true);
             }
             let tip = "the lines as they are, without looking for a known log format";
@@ -2279,7 +2282,7 @@ impl App {
                                 }
                             });
                         ui.add_space(8.0);
-                        widgets::section(ui, "Supported firewalls and VPNs");
+                        widgets::section(ui, "Supported firewalls and VPNs (beta)");
                         egui::Grid::new("vendors")
                             .num_columns(2)
                             .min_row_height(14.0)
@@ -2299,6 +2302,15 @@ impl App {
                             });
                         ui.add_space(6.0);
                         widgets::hint(ui, "Other vendors: CEF and LEEF messages are read too.");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            widgets::hint(ui, "A log is read wrong, or not at all?");
+                            ui.hyperlink_to(RichText::new("Open an issue").small(), ISSUES)
+                                .on_hover_text(
+                                    "Give the vendor, the version and an anonymised line: \
+                                     no real address, name or user.",
+                                );
+                        });
                         ui.add_space(6.0);
                         widgets::hint(
                             ui,

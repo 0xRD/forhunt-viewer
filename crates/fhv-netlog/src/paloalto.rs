@@ -404,7 +404,7 @@ pub fn parse(line: &str, h: &Header) -> Option<Record> {
 }
 
 static USER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\buser(?:name)?:? (?:'([^']+)'|<([^>]+)>)|(?:authentication|authenticated) for user ([^\s']+?)[.,]?(?:\s|$)").unwrap()
+    Regex::new(r"(?i)\buser(?:name)?:? (?:'([^']+)'|<([^>]+)>)|\buser name: ([^,]+)|\buser:? ?(\S+?) (?:logged|failed)|\bUser:(\S+?)\.?(?:\s|$)|(?:authentication|authenticated) for user ([^\s']+?)[.,]?(?:\s|$)").unwrap()
 });
 static FROM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:from|login from|source|initiated by):? ([0-9a-f.:]+[0-9a-f])").unwrap()
@@ -414,7 +414,7 @@ static FROM: LazyLock<Regex> = LazyLock::new(|| {
 fn system(r: &mut Record, event: &str, msg: &str) {
     r.set(F::Message, msg);
     if let Some(c) = USER.captures(msg) {
-        let u = (1..=3).find_map(|i| c.get(i));
+        let u = (1..=6).find_map(|i| c.get(i));
         r.set(F::User, u.map_or("", |m| m.as_str()));
     }
     if let Some(c) = FROM.captures(msg)

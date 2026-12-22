@@ -16,12 +16,17 @@ macro_rules! re {
 }
 
 re! {
-    JUNOS_TAG = r"\b((?:RT_FLOW|RT_IDS|RT_IDP|RT_UTM|RT_SCREEN|RT_AAMW|RT_SECINTEL|APPTRACK|IDP|WEBFILTER|ANTISPAM|ANTIVIRUS|CONTENT_FILTERING|SECINTEL|AAMW|SRX_AAMW|KMD|IKE|DYNAMIC_VPN|JSRPD|UI|LOGIN|SSHD|FWAUTH|NSD)_[A-Z0-9_]+)\b(?::| \[)";
+    // Not after a dash: `%SEC_LOGIN-5-LOGIN_SUCCESS` is Cisco IOS.
+    JUNOS_TAG = r"(?:^|[^-\w])((?:RT_FLOW|RT_IDS|RT_IDP|RT_UTM|RT_SCREEN|RT_AAMW|RT_SECINTEL|APPTRACK|IDP|WEBFILTER|ANTISPAM|ANTIVIRUS|CONTENT_FILTERING|SECINTEL|AAMW|SRX_AAMW|KMD|IKE|DYNAMIC_VPN|JSRPD|UI|LOGIN|SSHD|FWAUTH|NSD)_[A-Z0-9_]+)\b(?::| \[)";
     // `RT_FLOW - RT_FLOW_SESSION_CLOSE`, as an application name.
     JUNOS_APP = r"\b(RT_FLOW|RT_IDS|RT_IDP|RT_UTM|RT_AAMW|RT_SECINTEL)\b";
     J_PAIR = r#"([A-Za-z][A-Za-z0-9._-]*)=["”]([^"”]*)["”]"#;
     J_FLOW = r"(\S+)/(\d+)->(\S+)/(\d+)(?:,(\d+))?(?: 0x[0-9a-f]+)? (\S+)(?: (\S+)/(\d+)->(\S+)/(\d+))?";
     J_RULES = r"(?:0x[0-9a-f]+ )?(\S+(?: rule)?) (\S+) (\S+(?: rule)?) (\S+) (\d+) (\S+) (\S+) (\S+) (\d+)";
+    // `192.0.2.1(5000)->192.0.2.2(80)`, `<192.0.2.1/5000->192.0.2.2/80>`.
+    J_ENDS = r"([0-9a-fA-F.:]+)[(/](\d+)\)?->([0-9a-fA-F.:]+)[(/](\d+)";
+    // `action=DROP, threat-severity=HIGH`, `URL=example.com OBJ=/`.
+    J_BARE = r#"\b(URL|action|threat-severity|name)=(?:"([^"]*)"|([^\s,"]+))"#;
     J_WHY = r"session (created|closed|denied)(?: ([^:]*):)?";
     J_BYTES = r"(\d+)\((\d+)\) (\d+)\((\d+)\) (\d+)";
     J_USER = r"(?i)\buser '?([^' ,]+)'?";
@@ -347,17 +352,51 @@ pub fn cef(p: Product, line: &str, h: &Header) -> Option<Record> {
 
 // ---------------------------------------------------------------- Check Point
 
-/// Check Point's enterprise number, on RFC 5424 structured data.
-const CP_OID: &str = "@1.3.6.1.4.1.2620 ";
+/// Check Point's enterprise number, on RFC 5424 structured data; relays
+/// shorten it.
+const CP_OID: [&str; 2] = ["@1.3.6.1.4.1.2620 ", "@2620 "];
+
+/// Log Exporter's Splunk format: `time=1|hostname=a|product=b|...`.
+fn is_checkpoint_pipes(line: &str) -> bool {
+    line.contains("|product=") && line.contains("|origin=") && line.contains("|ifdir=")
+}
+
+/// The pairs of that format; values may hold a `|`.
+fn pipes(line: &str) -> Pairs<'_> {
+    let mut kv = Pairs::new();
+    let start = line.find("time=").unwrap_or(0);
+    for part in line[start..].split('|') {
+        match part.split_once('=') {
+            Some((k, v))
+                if !k.is_empty()
+                    && !k.ends_with('\\')
+                    && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+            {
+                kv.push((k, Cow::Owned(v.replace("\\=", "="))));
+            }
+            _ => {
+                if let Some((_, v)) = kv.last_mut() {
+                    v.to_mut().push('|');
+                    v.to_mut().push_str(part);
+                }
+            }
+        }
+    }
+    kv
+}
 
 pub fn is_checkpoint(line: &str) -> bool {
-    (line.contains("CheckPoint ") || line.contains("Check Point ")) && line.contains(":\"")
+    ["CheckPoint ", "CheckPoint[", "Check Point "]
+        .iter()
+        .any(|s| line.contains(s))
+        && line.contains(":\"")
         || line.contains("loguid:\"") && line.contains("origin:\"")
-        || line.contains(CP_OID)
+        || CP_OID.iter().any(|s| line.contains(s))
+        || is_checkpoint_pipes(line)
 }
 
 const CHECKPOINT: &[(F, &[&str])] = &[
-    (F::Computer, &["origin"]),
+    (F::Computer, &["hostname", "origin"]),
     (F::Action, &["action", "act"]),
     (F::SrcIp, &["src", "client_ip"]),
     (F::SrcPort, &["s_port", "spt"]),
@@ -408,8 +447,10 @@ pub fn checkpoint(line: &str, h: &Header) -> Option<Record> {
     let mut r = Record::new(Product::CheckPoint, h);
     let mut kv = Pairs::new();
     let mut s = "";
-    if let Some(i) = line.find(CP_OID) {
-        kv = text::pairs(line[i + CP_OID.len()..].trim_end().trim_end_matches(']'));
+    if is_checkpoint_pipes(line) {
+        kv = pipes(line);
+    } else if let Some(i) = CP_OID.iter().find_map(|s| Some(line.find(s)? + s.len())) {
+        kv = text::pairs(line[i..].trim_end().trim_end_matches(']'));
     } else {
         // No bracket before the first pair in some relays' output.
         let first = line.find(":\"")?;
@@ -619,6 +660,9 @@ pub fn juniper(line: &str, h: &Header) -> Option<Record> {
         r.set(F::Message, msg);
         plain_flow(&mut r, msg);
     }
+    if !r.has(F::SrcIp) {
+        plain_ends(&mut r, line);
+    }
     let action = match &*name {
         n if n.contains("SESSION_CREATE") => "create",
         n if n.contains("SESSION_CLOSE") => "close",
@@ -660,6 +704,33 @@ pub fn juniper(line: &str, h: &Header) -> Option<Record> {
         }
     }
     Some(r)
+}
+
+/// Web filter and IDP events written as text.
+fn plain_ends(r: &mut Record, line: &str) {
+    let Some(c) = J_ENDS
+        .captures(line)
+        .filter(|c| crate::is_ip(&c[1]) && crate::is_ip(&c[3]))
+    else {
+        return;
+    };
+    for (f, i) in [
+        (F::SrcIp, 1),
+        (F::SrcPort, 2),
+        (F::DstIp, 3),
+        (F::DstPort, 4),
+    ] {
+        r.set(f, &c[i]);
+    }
+    for c in J_BARE.captures_iter(line) {
+        let f = match &c[1] {
+            "action" => F::Action,
+            "URL" => F::Url,
+            "threat-severity" => F::Severity,
+            _ => F::Threat,
+        };
+        r.or(f, c.get(2).or(c.get(3)).map_or("", |m| m.as_str()));
+    }
 }
 
 fn plain_flow(r: &mut Record, msg: &str) {

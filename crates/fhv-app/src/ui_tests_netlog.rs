@@ -88,7 +88,8 @@ fn the_start_page_names_every_vendor() {
     let dir = tempfile::tempdir().unwrap();
     let mut h = harness(dir.path(), vec![], 1400.0);
     h.step();
-    h.get_by_label("Supported firewalls and VPNs");
+    h.get_by_label("Supported firewalls and VPNs (beta)");
+    h.get_by_label("Open an issue");
     for s in fhv_netlog::SUPPORTED {
         h.get_by_label(s.vendor);
         h.get_by_label(s.products);
