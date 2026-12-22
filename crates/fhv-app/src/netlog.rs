@@ -171,13 +171,17 @@ impl<R: Read> Read for Utf16<R> {
     }
 }
 
-/// A line: UTF-8, else Windows-1252 (older devices).
+/// A line: UTF-8, and what is not as Windows-1252 (older devices). One bad
+/// byte leaves the rest of the line as it was.
 pub(crate) fn decode(b: &[u8]) -> std::borrow::Cow<'_, str> {
     match std::str::from_utf8(b) {
         Ok(s) => s.into(),
         Err(_) => {
             let mut out = Vec::with_capacity(b.len() + 16);
-            transcode(Encoding::Windows1252, b, &mut out);
+            for part in b.utf8_chunks() {
+                out.extend_from_slice(part.valid().as_bytes());
+                transcode(Encoding::Windows1252, part.invalid(), &mut out);
+            }
             String::from_utf8_lossy(&out).into_owned().into()
         }
     }

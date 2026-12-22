@@ -1427,6 +1427,66 @@ fn proxies() {
     }
 }
 
+/// The relay's time is that of the end of the session; its zone and the
+/// length of the session give the zone of the beginning.
+#[test]
+fn haproxy_sessions_that_last() {
+    let line = |at: &str, ms: u32| {
+        let s = format!(
+            "<134>1 {at} lb haproxy 12 - - 203.0.113.9:5000 [02/Mar/2026:10:00:00.123] fe be/s1 0/0/1/2/{ms} 200 100 - - ---- 1/1/1/1/0 0/0 \"GET /a HTTP/1.1\""
+        );
+        let t = check(&s, Product::HaProxy, &[(F::Url, "/a")])
+            .stamp
+            .unwrap();
+        (t.text(), t.offset)
+    };
+    let utc = "2026-03-02 10:00:00.123".to_string();
+    assert_eq!(
+        line("2026-03-02T11:15:30+01:00", 930_000),
+        (utc.clone(), Some(0))
+    );
+    let paris = "2026-03-02 09:00:00.123".to_string();
+    assert_eq!(line("2026-03-02T09:15:32Z", 930_000), (paris, Some(3600)));
+    // The two do not fit: as written, without a zone.
+    assert_eq!(line("2026-03-02T11:20:30+01:00", 930_000), (utc, None));
+}
+
+/// An event in CEF is one, whatever its message quotes.
+#[test]
+fn cef_that_quotes_an_access_log() {
+    let event = "CEF:0|V|P|1|1|n|5|src=192.0.2.1 act=blocked msg=x [02/Mar/2026:10:15:30 +0000] \"GET / HTTP/1.1\" 200 5";
+    for head in ["", "203.0.113.9 ", "Mar  2 10:15:30 waf01 "] {
+        let r = parse(&format!("{head}{event}")).unwrap();
+        assert_eq!(r.get(F::SrcIp), "192.0.2.1", "{head}");
+        assert_eq!(r.product, Product::Other, "{head}");
+    }
+    // And the other way round.
+    let line = ACCESS.replace("/up.php?x=1", "/?CEF:0|V|P|1|1|n|5|src=192.0.2.1");
+    check(&line, Product::WebAccess, &[(F::SrcIp, "203.0.113.99")]);
+}
+
+/// Empty columns between tabs do not shift the others.
+#[test]
+fn w3c_between_tabs() {
+    let mut l = Layout::default();
+    l.directive("#Software: X");
+    l.directive("#Fields: date\ttime\tcs-username\tc-ip\tcs(User-Agent)\tcs-method\tsc-status");
+    let r = l
+        .parse("2026-03-02\t10:15:30\t\t203.0.113.9\tMy Agent\tGET\t200")
+        .unwrap();
+    for (f, v) in [
+        (F::User, ""),
+        (F::SrcIp, "203.0.113.9"),
+        (F::UserAgent, "My Agent"),
+        (F::Status, "200"),
+    ] {
+        assert_eq!(r.get(f), v);
+    }
+    // One column is missing, and a space makes up for it.
+    let cut = "2026-03-02\t10:15:30\tbob\t203.0.113.9\tMy Agent\tGET";
+    assert!(l.parse(cut).is_none());
+}
+
 #[test]
 fn error_logs() {
     let r = check(

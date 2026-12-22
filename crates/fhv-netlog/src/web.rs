@@ -82,11 +82,16 @@ impl Layout {
         if self.fields.is_empty() {
             return None;
         }
+        // An empty column between tabs is one too, so tabs come first.
+        let line = line.trim_matches([' ', '\r', '\n']);
+        let mut v: Vec<&str> = line.split('\t').collect();
+        if v.len() != self.fields.len() && v.len() * 2 > self.fields.len() {
+            // Tabs between columns, and one is missing.
+            return None;
+        }
         let line = line.trim();
-        let mut v: Vec<&str> = line.split_whitespace().collect();
-        // An empty column between tabs is one too.
-        if v.len() != self.fields.len() && line.contains('\t') {
-            v = line.split('\t').collect();
+        if v.len() != self.fields.len() {
+            v = line.split_whitespace().collect();
         }
         if v.len() != self.fields.len() {
             v = Tokens(line).map(|t| t.text()).collect();
@@ -340,6 +345,23 @@ fn pick(own: Stamp, relay: Option<Stamp>) -> Stamp {
         .unwrap_or(own)
 }
 
+/// HAProxy writes a line at the end of a session, which can last hours, with
+/// the time it began and no zone. The end and the length of the session
+/// give the zone, if the relay names its own.
+fn began(own: Stamp, relay: Option<Stamp>, length: i64) -> Stamp {
+    const STEP: i64 = 15 * 60;
+    let Some(end) = relay.filter(|s| own.offset.is_none() && s.offset.is_some() && s.year) else {
+        return own;
+    };
+    let off = own.secs - (end.utc() - length);
+    let zone = (off + STEP / 2).div_euclid(STEP) * STEP;
+    Stamp {
+        // Clocks a minute apart are common; more is not a zone.
+        offset: ((off - zone).abs() <= 60 && zone.abs() <= 14 * 3600).then_some(zone as i32),
+        ..own
+    }
+}
+
 /// Any line of this module's formats.
 pub fn parse(line: &str) -> Option<Record> {
     let none = Header::default();
@@ -547,7 +569,7 @@ fn haproxy(s: &str, h: &Header) -> Option<Record> {
     }
     let own = time::clf(date)?.0;
     let mut r = Record::new(Product::HaProxy, h);
-    r.stamp = Some(pick(own, h.stamp));
+    let mut length = 0;
     let more = |r: &mut Record, name: &str, v: &str| {
         if v != "-" {
             r.more(name, v);
@@ -561,7 +583,9 @@ fn haproxy(s: &str, h: &Header) -> Option<Record> {
             r.set(F::Status, &c[5]);
         }
         r.set(F::BytesReceived, &c[6]);
-        r.set(F::Duration, &seconds(c[4].rsplit('/').next().unwrap_or("")));
+        let total = c[4].rsplit('/').next().unwrap_or("");
+        r.set(F::Duration, &seconds(total));
+        length = total.trim_start_matches('+').parse().unwrap_or(0);
         for (name, i) in [
             ("Frontend", 1),
             ("Backend", 2),
@@ -595,7 +619,9 @@ fn haproxy(s: &str, h: &Header) -> Option<Record> {
         r.set(F::Category, "traffic");
         r.set(F::LogType, "tcp");
         r.set(F::BytesReceived, &c[5]);
-        r.set(F::Duration, &seconds(c[4].rsplit('/').next().unwrap_or("")));
+        let total = c[4].rsplit('/').next().unwrap_or("");
+        r.set(F::Duration, &seconds(total));
+        length = total.trim_start_matches('+').parse().unwrap_or(0);
         if &c[6] == "--" {
             r.set(F::Outcome, "allowed");
         }
@@ -620,12 +646,9 @@ fn haproxy(s: &str, h: &Header) -> Option<Record> {
         r.set(F::Message, &c[3]);
         r.set(F::Outcome, "failure");
     }
+    r.stamp = Some(began(own, h.stamp, length / 1000));
     client(&mut r, from);
     r.set(F::SrcPort, port);
-    // The line is written at the end of a session, which can last hours.
-    if r.stamp != Some(own) {
-        r.more("AcceptDate", date);
-    }
     Some(r)
 }
 

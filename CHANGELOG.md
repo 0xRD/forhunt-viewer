@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.13.0 (unreleased)
+## 0.13.0 (2026-12-22)
 
 - **Web server and proxy logs (beta)** open directly: IIS (W3C with any choice of
   fields, HTTPERR, FTP), Apache and Nginx (access and error logs, ModSecurity),

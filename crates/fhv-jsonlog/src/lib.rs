@@ -14,6 +14,7 @@ pub mod value;
 
 use fhv_netlog::time::{self, Stamp};
 use split::{Shape, Splitter};
+use value::Value;
 
 /// What a file is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +24,9 @@ pub struct Kind {
     pub cloud: bool,
     /// Several records, most with a time: a log, not a configuration.
     pub log: bool,
+    /// False if its first record is longer than what was looked at, and
+    /// more of it could change the answer.
+    pub sure: bool,
 }
 
 /// Records looked at to tell what a file is.
@@ -30,8 +34,8 @@ const FIRST: usize = 50;
 
 /// `head` is the start of the file, `whole` says it is all of it.
 pub fn sniff(head: &[u8], whole: bool) -> Option<Kind> {
-    let shape = split::shape(head, whole)?;
-    let (mut n, mut cloud, mut timed) = (0, 0, 0);
+    let (shape, sure) = split::shape(head, whole)?;
+    let (mut n, mut read, mut cloud, mut timed) = (0, 0, 0, 0);
     let mut s = Splitter::new(shape.clone());
     while n < FIRST
         && let Some(r) = s.next(head, whole)
@@ -42,12 +46,14 @@ pub fn sniff(head: &[u8], whole: bool) -> Option<Kind> {
         let Some(v) = value::parse(record(&text)) else {
             continue;
         };
+        read += 1;
         cloud += usize::from(cloud::inner(&v).is_some());
         let mut names = table::Names::default();
         names.add(&v);
         timed += usize::from(names.columns().time().is_some());
     }
-    if matches!(shape, Shape::Csv(..)) && cloud == 0 {
+    // Brackets around something else, or no audit export.
+    if (n > 0 && read == 0) || (matches!(shape, Shape::Csv(..)) && cloud == 0) {
         return None;
     }
     Some(Kind {
@@ -55,6 +61,7 @@ pub fn sniff(head: &[u8], whole: bool) -> Option<Kind> {
         cloud: cloud > 0 && (cloud * 2 >= n || matches!(shape, Shape::Csv(..))),
         log: n > 1 && timed * 2 >= n,
         shape,
+        sure,
     })
 }
 
@@ -70,6 +77,97 @@ pub fn audit<'a>(shape: &Shape, text: &'a str) -> std::borrow::Cow<'a, str> {
         }
     }
     text.into()
+}
+
+/// The columns of a row of an audit export that say more than its record
+/// `v`, as a JSON object; all of them if the record could not be read.
+pub fn beside(names: &[String], cells: &[String], v: Option<&Value>) -> Option<String> {
+    let known = |name: &str, cell: &str| {
+        let Some(v) = v else { return false };
+        let of = |n: &str| {
+            v.get(n)
+                .is_some_and(|x| x.text().trim().eq_ignore_ascii_case(cell))
+        };
+        match &*name.to_ascii_lowercase() {
+            // Written in another way in the record.
+            "creationdate" | "creationtime" | "recordtype" => true,
+            "userids" | "userid" => of("UserId"),
+            "operations" | "operation" => of("Operation"),
+            "identity" | "recordid" => of("Id"),
+            _ => false,
+        }
+    };
+    let mut out: value::Members = Vec::new();
+    for (i, c) in cells.iter().enumerate() {
+        let name = names.get(i).map_or("", |n| n.trim());
+        let cell = c.trim();
+        if cell.is_empty() || (split::is_audit(name) && v.is_some()) || known(name, cell) {
+            continue;
+        }
+        let name = match name {
+            "" => format!("column {}", i + 1).into(),
+            n => n.into(),
+        };
+        out.push((name, Value::Str(cell.into())));
+    }
+    (!out.is_empty()).then(|| Value::Obj(out).json())
+}
+
+/// How an audit export writes the dates of its own columns: `3/4/2021
+/// 5:06:07 PM` is April or March depending on who exported it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dates {
+    MonthFirst,
+    DayFirst,
+}
+
+/// The order of the dates in the column `date`, from rows that also have
+/// the same time in their record, in UTC. `None` if they do not tell or do
+/// not agree.
+pub fn dates(shape: &Shape, head: &[u8], date: usize) -> Option<Dates> {
+    let Shape::Csv(sep, names) = shape else {
+        return None;
+    };
+    let audit = names.iter().position(|n| split::is_audit(n))?;
+    let mut s = Splitter::new(shape.clone());
+    let (mut found, mut n) = (None, 0);
+    while let Some(r) = s.next(head, false) {
+        n += 1;
+        if found.is_some() && n > 1000 {
+            break;
+        }
+        let cells = split::cells(&String::from_utf8_lossy(&head[r]), *sep);
+        let (Some(d), Some(a)) = (cells.get(date), cells.get(audit)) else {
+            continue;
+        };
+        if when(d).is_some() {
+            return None;
+        }
+        let Some(at) = value::parse(a).and_then(|v| when(v.get("CreationTime")?.text())) else {
+            continue;
+        };
+        let is = |o| short(d, o).is_some_and(|t| t.secs == at.utc());
+        let order = match (is(Dates::MonthFirst), is(Dates::DayFirst)) {
+            (true, false) => Dates::MonthFirst,
+            (false, true) => Dates::DayFirst,
+            // The third of March, or not a date like that.
+            (true, true) => continue,
+            (false, false) if short(d, Dates::MonthFirst).is_none() => continue,
+            (false, false) => return None,
+        };
+        if found.is_some_and(|f| f != order) {
+            return None;
+        }
+        found = Some(order);
+    }
+    found
+}
+
+/// `3/25/2021 12:36:42 PM` or `25/03/2021 12:36:42`, as UTC.
+pub fn short(s: &str, order: Dates) -> Option<Stamp> {
+    let mut t = time::short(s.trim(), order == Dates::DayFirst)?;
+    t.offset = Some(0);
+    Some(t)
 }
 
 /// A line without the comma some exports leave at its end.
