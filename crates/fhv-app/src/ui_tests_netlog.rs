@@ -113,6 +113,11 @@ fn the_start_page_names_every_vendor() {
         h.get_by_label(s.vendor);
         h.get_by_label(s.products);
     }
+    h.get_by_label("Supported web servers and proxies (beta)");
+    for (name, logs) in fhv_netlog::SUPPORTED_WEB {
+        h.get_by_label(name);
+        h.get_by_label(logs);
+    }
 }
 
 /// The README's table is the same list.
@@ -125,6 +130,10 @@ fn the_readme_names_every_vendor() {
             "| {} | {} | {} | {} |",
             s.vendor, s.products, s.formats, vpn
         );
+        assert!(readme.contains(&row), "missing in README.md:\n{row}");
+    }
+    for (name, logs) in fhv_netlog::SUPPORTED_WEB {
+        let row = format!("| {name} | {logs} |");
         assert!(readme.contains(&row), "missing in README.md:\n{row}");
     }
 }

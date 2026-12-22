@@ -15,6 +15,8 @@ It is the graphical companion of
 - **Firewall and VPN logs** of [16 vendors](#supported-firewalls-and-vpns-beta), in beta:
   Palo Alto, Fortinet, Cisco, Check Point, Juniper, Sophos and more. Drop the
   log as it is, `.gz` included.
+- **Web server and proxy logs**, in beta: [IIS, Apache, Nginx, HAProxy and
+  Squid](#supported-web-servers-and-proxies-beta), in the same columns.
 - **CSV / TSV**: forhunt, Eric Zimmerman's tools (EvtxECmd, MFTECmd...),
   Hayabusa, plaso, or anything else.
 
@@ -50,6 +52,21 @@ and a Fortinet log make one timeline. No line is dropped: what no parser knows
 is kept as it is. [Details and limits](docs/GUIDE.md#firewall-and-vpn-logs).
 
 ![Logs of five vendors in one timeline: product, category, outcome, addresses, and the fields of the selected row](docs/screenshots/firewall.png)
+
+## Supported web servers and proxies (beta)
+
+| Server | Logs read |
+|---|---|
+| Microsoft IIS | W3C logs with any choice of fields, HTTPERR, FTP |
+| Apache | access logs (common, combined, vhost), error log, ModSecurity |
+| Nginx | access logs (combined, main), error log |
+| HAProxy | HTTP, HTTPS, TCP and CLF formats, events |
+| Squid | access.log (native, common, combined), cache.log |
+
+They share the firewall columns, plus `Method`, `Status`, `Host`, `Url`,
+`UserAgent` and `Referer`: web, proxy and firewall logs opened together make
+one timeline. W3C logs of other programs are read too when they have their
+`#Fields` line. [Details and limits](docs/GUIDE.md#web-server-and-proxy-logs).
 
 ## Highlights
 

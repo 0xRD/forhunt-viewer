@@ -1253,3 +1253,359 @@ fn stripped_headers_and_pipes() {
     let r = parse("LEEF:1.0|Acme|EP|1|exec|sev=1 src=192.0.2.47 usrName=bob cmd=a | b").unwrap();
     assert_eq!((r.get(F::SrcIp), r.get(F::User)), ("192.0.2.47", "bob"));
 }
+
+const ACCESS: &str = r#"203.0.113.99 - alice [02/Mar/2026:10:15:30 +0100] "POST /up.php?x=1 HTTP/1.1" 200 1234 "https://www.example.com/a" "Mozilla/5.0 (X11; Linux x86_64)""#;
+const SQUID: &str = "1772442930.123   1045 192.0.2.10 TCP_TUNNEL/200 5120 CONNECT www.example.com:443 bob HIER_DIRECT/198.51.100.7 -";
+const HAPROXY: &str = r#"Mar  2 10:16:40 lb-01 haproxy[77]: 203.0.113.99:40000 [02/Mar/2026:10:15:30.250] www~ app/web1 0/0/1/29/70030 403 512 - - PR-- 3/2/1/1/0 0/0 {www.example.com|Mozilla/5.0 (X11)} {} "GET /admin HTTP/1.1""#;
+const NGINX_ERROR: &str = r#"2026/03/02 10:15:30 [error] 800#0: *12 user "bob": password mismatch, client: 203.0.113.99, server: www.example.com, request: "GET /admin HTTP/1.1", host: "www.example.com:8443", referrer: "https://www.example.com/""#;
+const APACHE_ERROR: &str = "[Mon Mar 02 10:15:30.123456 2026] [auth_basic:error] [pid 900:tid 1] [client [2001:db8::7]:40000] AH01617: user bob: authentication failure for \"/admin\": Password Mismatch, referer: https://www.example.com/";
+const MODSEC: &str = r#"[Mon Mar 02 10:15:30 2026] [error] [client 203.0.113.99:40000] [client 203.0.113.99] ModSecurity: Access denied with code 403 (phase 2). Matched. [file "/etc/crs.conf"] [line "1"] [id "949110"] [msg "Inbound Anomaly Score Exceeded"] [severity "CRITICAL"] [hostname "www.example.com"] [uri "/x"]"#;
+const IIS_LINE: &str = r"2026-03-02 09:15:30 192.0.2.20 POST /owa/auth.owa a=1 443 CORP\bob 203.0.113.99 Mozilla/5.0+(compatible;+bot;++http://b.example/) - 401 1 1326 1015";
+
+const WEB_LINES: &[&str] = &[
+    ACCESS,
+    SQUID,
+    HAPROXY,
+    NGINX_ERROR,
+    APACHE_ERROR,
+    MODSEC,
+    IIS_LINE,
+];
+
+#[test]
+fn access_logs() {
+    let r = check(
+        ACCESS,
+        Product::WebAccess,
+        &[
+            (F::Category, "web"),
+            (F::Outcome, "allowed"),
+            (F::SrcIp, "203.0.113.99"),
+            (F::User, "alice"),
+            (F::Method, "POST"),
+            (F::Url, "/up.php?x=1"),
+            (F::Status, "200"),
+            (F::BytesReceived, "1234"),
+            (F::Referer, "https://www.example.com/a"),
+            (F::UserAgent, "Mozilla/5.0 (X11; Linux x86_64)"),
+        ],
+    );
+    assert_eq!(iso(&r), "2026-03-02 09:15:30Z");
+    // Behind syslog, the sender is known.
+    let r = check(
+        &format!("<190>Mar  2 10:15:31 web-01 nginx: {ACCESS}"),
+        Product::Nginx,
+        &[(F::Computer, "web-01"), (F::SrcIp, "203.0.113.99")],
+    );
+    assert_eq!(iso(&r), "2026-03-02 09:15:30Z");
+    // `vhost_combined`, and lighttpd's site in the place of the identity.
+    let host = &[(F::Host, "www.example.com"), (F::SrcIp, "203.0.113.99")];
+    let v = format!("www.example.com:443 {ACCESS}");
+    check(&v, Product::WebAccess, host);
+    check(&v, Product::WebAccess, &[(F::DstPort, "443")]);
+    let l = ACCESS.replacen(" - ", " www.example.com ", 1);
+    check(&l, Product::WebAccess, host);
+    // The `main` format, sizes in between, no size.
+    let r = check(
+        &format!(
+            "{} 77 \"-\" \"curl/8\" \"198.51.100.7, 192.0.2.1\"",
+            ACCESS.split(" \"https").next().unwrap()
+        ),
+        Product::WebAccess,
+        &[(F::UserAgent, "curl/8"), (F::Referer, "")],
+    );
+    assert_eq!(extra(&r, "X-Forwarded-For"), "198.51.100.7, 192.0.2.1");
+    // A TLS handshake on the plain port, a name for client.
+    let r = check(
+        r#"host.example.net - - [02/Mar/2026:10:15:30 +0100] "\x16\x03\x01" 400 - "-" "-""#,
+        Product::WebAccess,
+        &[
+            (F::Message, r"\x16\x03\x01"),
+            (F::Method, ""),
+            (F::SrcIp, ""),
+            (F::Outcome, ""),
+            (F::BytesReceived, ""),
+        ],
+    );
+    assert_eq!(extra(&r, "SrcHost"), "host.example.net");
+    // Squid's `combined`.
+    check(
+        &format!("{ACCESS} TCP_DENIED:HIER_NONE"),
+        Product::Squid,
+        &[(F::Action, "TCP_DENIED"), (F::Outcome, "blocked")],
+    );
+    // Logged behind a proxy: the address nearest to the server.
+    check(
+        &format!("198.51.100.7, {ACCESS}"),
+        Product::WebAccess,
+        &[(F::SrcIp, "203.0.113.99")],
+    );
+}
+
+#[test]
+fn only_failed_logins_are_failures() {
+    let with = |user: &str, status: &str| {
+        let l = ACCESS
+            .replace("alice", user)
+            .replace("\" 200 ", &format!("\" {status} "));
+        parse(&l).unwrap().get(F::Outcome).to_string()
+    };
+    assert_eq!(with("alice", "401"), "failure");
+    assert_eq!(with("-", "401"), "");
+    assert_eq!(with("-", "403"), "blocked");
+    assert_eq!(with("-", "404"), "");
+    assert_eq!(with("-", "302"), "allowed");
+}
+
+#[test]
+fn proxies() {
+    let r = check(
+        SQUID,
+        Product::Squid,
+        &[
+            (F::Action, "TCP_TUNNEL"),
+            (F::Outcome, "allowed"),
+            (F::SrcIp, "192.0.2.10"),
+            (F::DstIp, "198.51.100.7"),
+            (F::DstPort, "443"),
+            (F::Host, "www.example.com"),
+            (F::User, "bob"),
+            (F::Duration, "1.045"),
+        ],
+    );
+    assert_eq!(iso(&r), "2026-03-02 09:15:30.123Z");
+    // Through another proxy, the peer is not the site.
+    let r = check(
+        &SQUID.replace("HIER_DIRECT", "FIRSTUP_PARENT"),
+        Product::Squid,
+        &[(F::DstIp, "")],
+    );
+    assert_eq!(extra(&r, "Peer"), "198.51.100.7");
+    check(
+        "2026/03/02 10:15:30 kid1| WARNING: disk full",
+        Product::Squid,
+        &[(F::Category, "system"), (F::Message, "WARNING: disk full")],
+    );
+    let r = check(
+        HAPROXY,
+        Product::HaProxy,
+        &[
+            (F::Computer, "lb-01"),
+            (F::SrcIp, "203.0.113.99"),
+            (F::SrcPort, "40000"),
+            (F::Status, "403"),
+            (F::Outcome, "blocked"),
+            (F::Url, "/admin"),
+            (F::UserAgent, "Mozilla/5.0 (X11)"),
+            (F::Duration, "70.03"),
+        ],
+    );
+    // When the request came, not when the line was written.
+    assert_eq!(iso(&r), "2026-03-02 10:15:30.25");
+    assert_eq!(extra(&r, "TerminationState"), "PR--");
+    assert_eq!(extra(&r, "Server"), "web1");
+    let head = "Mar  2 10:16:40 lb-01 haproxy[77]: ";
+    let at = "203.0.113.99:40000 [02/Mar/2026:10:15:30.250] ";
+    for (body, want) in [
+        (
+            format!("{at}ssh ssh/s1 1/0/5007 212 -- 0/0/0/0/0 0/0"),
+            &[(F::Category, "traffic"), (F::Duration, "5.007")][..],
+        ),
+        (
+            format!("{at}www/1: SSL handshake failure"),
+            &[
+                (F::Outcome, "failure"),
+                (F::Message, "SSL handshake failure"),
+            ],
+        ),
+        (
+            "Server app/web1 is DOWN.".to_string(),
+            &[(F::Category, "system")],
+        ),
+    ] {
+        check(&format!("{head}{body}"), Product::HaProxy, want);
+    }
+}
+
+#[test]
+fn error_logs() {
+    let r = check(
+        NGINX_ERROR,
+        Product::Nginx,
+        &[
+            (F::Category, "auth"),
+            (F::Outcome, "failure"),
+            (F::User, "bob"),
+            (F::SrcIp, "203.0.113.99"),
+            (F::Url, "/admin"),
+            (F::Host, "www.example.com:8443"),
+            (F::DstPort, ""),
+            (F::Message, "user \"bob\": password mismatch"),
+        ],
+    );
+    assert_eq!(iso(&r), "2026-03-02 10:15:30");
+    check(
+        APACHE_ERROR,
+        Product::Apache,
+        &[
+            (F::Category, "auth"),
+            (F::Outcome, "failure"),
+            (F::User, "bob"),
+            (F::SrcIp, "2001:db8::7"),
+            (F::SrcPort, "40000"),
+            (F::MsgId, "AH01617"),
+            (F::Referer, "https://www.example.com/"),
+        ],
+    );
+    check(
+        MODSEC,
+        Product::Apache,
+        &[
+            (F::Category, "threat"),
+            (F::Outcome, "blocked"),
+            (F::Rule, "949110"),
+            (F::Threat, "Inbound Anomaly Score Exceeded"),
+            (F::SrcPort, "40000"),
+            (F::Url, "/x"),
+        ],
+    );
+}
+
+/// What a client can write must not change who it is.
+#[test]
+fn forged_values_stay_values() {
+    // The user name closes the message and adds a context of its own.
+    let fake = r#"x": password mismatch, client: 192.0.2.66, server: a, request: "GET / HTTP/1.1", host: "b""#;
+    let r = check(
+        &NGINX_ERROR.replace("\"bob", &format!("\"{fake}")),
+        Product::Nginx,
+        &[(F::SrcIp, "203.0.113.99")],
+    );
+    assert!(extra(&r, "ClientNote").contains("several clients"));
+    // The referrer adds one after the true context.
+    let r = check(
+        &NGINX_ERROR.replace(
+            "referrer: \"https://www.example.com/",
+            "referrer: \"x, client: 192.0.2.66, server: a",
+        ),
+        Product::Nginx,
+        &[(F::SrcIp, "203.0.113.99")],
+    );
+    assert!(!extra(&r, "ClientNote").is_empty());
+    // A user name that looks like the rest of an access line.
+    let user = r#"x [01/Jan/2020:00:00:00 +0000] \"GET /fake HTTP/1.1\" 200 1"#;
+    let r = check(
+        &ACCESS.replace("alice", user),
+        Product::WebAccess,
+        &[(F::Url, "/up.php?x=1"), (F::SrcIp, "203.0.113.99")],
+    );
+    assert_eq!(iso(&r), "2026-03-02 09:15:30Z");
+    // An access line inside a user name of the error log.
+    let fake = r#"x - - [01/Jan/2020:00:00:00 +0000] "GET /fake HTTP/1.1" 200 1"#;
+    for l in [NGINX_ERROR, APACHE_ERROR] {
+        for l in [
+            l.replace("bob", fake),
+            format!("Mar  2 10:15:30 web nginx: {}", l.replace("bob", fake)),
+        ] {
+            assert_ne!(parse(&l).unwrap().get(F::Url), "/fake", "{l}");
+        }
+    }
+    // Lines of firewalls in the URL and the user agent.
+    for other in ALL {
+        let other = other.replace('"', "\\\"");
+        let l = ACCESS
+            .replace("/up.php", &other)
+            .replace("Mozilla/5.0", &other);
+        check(&l, Product::WebAccess, &[(F::SrcIp, "203.0.113.99")]);
+    }
+}
+
+#[test]
+fn w3c_logs() {
+    let mut layout = Layout::default();
+    for l in [
+        "#Software: Microsoft Internet Information Services 10.0",
+        "#Date: 2026-03-02 00:00:00",
+        "#Fields: time cs-uri-stem cs-uri-query c-ip sc-status time-taken cs(Cookie)",
+    ] {
+        layout.directive(l);
+    }
+    let r = parse_in(&layout, "09:15:30 /a.aspx id=7 203.0.113.99 500 20 s=1").unwrap();
+    assert_eq!(iso(&r), "2026-03-02 09:15:30Z");
+    assert_eq!(
+        (r.get(F::Url), r.get(F::Duration)),
+        ("/a.aspx?id=7", "0.02")
+    );
+    assert_eq!(extra(&r, "cs(Cookie)"), "s=1");
+    assert!(parse_in(&layout, "09:15:30 /a.aspx id=7 203.0.113.99").is_none());
+    // Another program's header replaces it.
+    layout.directive("#Software: Example Proxy");
+    assert!(parse_in(&layout, "09:15:30 /a.aspx id=7 203.0.113.99 500 20 s=1").is_none());
+    layout.directive(
+        "#Fields: date time c-ip cs-method cs-uri-scheme cs-host cs-uri-port cs-uri-path sc-status cs(User-Agent)",
+    );
+    let r = parse_in(
+        &layout,
+        "2026-03-02 09:15:30 192.0.2.10 GET http www.example.com 8080 /a 200 \"two words\"",
+    )
+    .unwrap();
+    assert_eq!(r.product_name(), "Example Proxy");
+    assert_eq!(r.get(F::Url), "http://www.example.com:8080/a");
+    assert_eq!(r.get(F::UserAgent), "two words");
+    // Not web logs: the Windows firewall has its own reader.
+    layout.directive("#Fields: date time action protocol src-ip dst-ip");
+    assert!(parse_in(&layout, "2026-03-02 10:15:30 a b c d").is_none());
+    // Without a header: IIS's default columns.
+    check(
+        IIS_LINE,
+        Product::Iis,
+        &[
+            (F::Outcome, "failure"),
+            (F::User, r"CORP\bob"),
+            (F::SrcIp, "203.0.113.99"),
+            (F::DstPort, "443"),
+            (
+                F::UserAgent,
+                "Mozilla/5.0 (compatible; bot; +http://b.example/)",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn web_logs_are_sniffed() {
+    for l in WEB_LINES {
+        assert!(sniff(&format!("{l}\n{l}\n")), "{l}");
+        assert!(sniff(l), "{l}");
+    }
+    let iis = "#Software: Microsoft Internet Information Services 10.0\r\n#Version: 1.0\r\n#Date: 2026-03-02 00:00:00\r\n#Fields: date time c-ip cs-uri-stem\r\n2026-03-02 09:15:30 192.0.2.1 /a\r\n";
+    assert!(sniff(iis));
+    // Exchange writes CSV under such a header: a table.
+    assert!(!sniff(
+        "#Software: Microsoft Exchange Server\r\n#Fields: date-time,client-ip,event-id\r\n2026-03-02T09:15:30.000Z,192.0.2.1,SEND\r\n2026-03-02T09:15:31.000Z,192.0.2.1,SEND\r\n"
+    ));
+    assert!(!sniff("Time,Request\n2026-03-02,GET / HTTP/1.1\n"));
+}
+
+/// Cut anywhere, or with odd bytes anywhere: no panic.
+#[test]
+fn web_lines_survive_anything() {
+    for l in WEB_LINES {
+        for (i, _) in l.char_indices() {
+            let _ = parse(&l[..i]);
+            let _ = parse(&l[i..]);
+            for c in ["\"", "[", "é", "\\", " ", "{"] {
+                let _ = parse(&format!("{}{c}{}", &l[..i], &l[i..]));
+            }
+        }
+    }
+    // No quadratic time on a long hostile line.
+    let t = std::time::Instant::now();
+    for s in [" [", ", client: ", "\"", "] \"", "\\", "[client "] {
+        let s = s.repeat(200_000);
+        let _ = parse(&format!("203.0.113.99 - - {s}"));
+        let _ = parse(&format!("{NGINX_ERROR}{s}"));
+        let _ = parse(&format!("{MODSEC}{s}"));
+    }
+    assert!(t.elapsed().as_secs() < 30, "{:?}", t.elapsed());
+}
