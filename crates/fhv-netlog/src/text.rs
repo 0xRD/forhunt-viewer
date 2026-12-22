@@ -20,6 +20,27 @@ pub struct Header<'a> {
 /// Splits off a syslog header (RFC 3164, RFC 5424, or just a date). A line
 /// without one is all body.
 pub fn header(line: &str) -> Header<'_> {
+    let h = one_header(line);
+    // `Mar  1 12:00:05 relay Mar 01 2024 17:00:00 fw1 : text`: the device's
+    // own header behind the relay's. Its time is the event's, unless only the
+    // relay's names its zone.
+    if h.prog.is_empty()
+        && !h.host.is_empty()
+        && time::any(h.body).is_some()
+        && let inner = one_header(h.body)
+        && let (Some(own), Some(relay)) = (inner.stamp, h.stamp)
+        && !(inner.host.is_empty() && inner.prog.is_empty())
+    {
+        let known = own.offset.is_some() || relay.offset.is_none();
+        return Header {
+            stamp: Some(if known { own } else { relay }),
+            ..inner
+        };
+    }
+    h
+}
+
+fn one_header(line: &str) -> Header<'_> {
     let line = line.trim_start_matches('\u{feff}').trim();
     let mut s = line;
     if let Some(t) = s.strip_prefix('<')
@@ -55,6 +76,11 @@ pub fn header(line: &str) -> Header<'_> {
         body: rest.trim_start_matches([' ', ':']),
         ..Header::default()
     };
+    // `10:15:30 BST: text`
+    let (zone, after) = word(h.body);
+    if time::is_zone_name(zone.trim_end_matches(':')) {
+        h.body = after.trim_start_matches([' ', ':']);
+    }
     // `host prog[pid]: body`, `host: body`, `prog: body`, `host body`.
     let (a, after) = word(h.body);
     if let Some(p) = program(a) {
@@ -426,28 +452,52 @@ pub fn leef(line: &str) -> Option<Event<'_>> {
     let s = start(line, "LEEF:", &["1.0|", "2.0|"])?;
     let two = s.starts_with('2');
     let (h, mut ext) = header_fields(s, 5)?;
-    let mut sep = "\t";
+    let mut sep = String::from("\t");
     if two && let Some((d, rest)) = ext.split_once('|') {
         // `^`, `x09`, `0x7c` or nothing.
         let hex = d.trim_start_matches("0x").trim_start_matches('x');
         if d.is_empty() || d.chars().count() == 1 || hex.len() < d.len() {
             ext = rest;
             if d.chars().count() == 1 {
-                sep = d;
+                sep = d.to_string();
+            } else if let Some(c) = u8::from_str_radix(hex, 16).ok().filter(u8::is_ascii) {
+                sep = char::from(c).to_string();
             }
         }
     }
-    if !ext.contains(sep) && ext.contains("#011") {
-        sep = "#011";
-    }
-    let ext: Pairs = if ext.contains(sep) {
-        ext.split(sep)
-            .filter_map(|p| p.split_once('='))
-            .map(|(k, v)| (k.trim(), Cow::Borrowed(v.trim())))
-            .collect()
+    let sep = sep.as_str();
+    let sep = if !ext.contains(sep) && ext.contains("#011") {
+        "#011"
     } else {
-        pairs(ext)
+        sep
     };
+    let ext: Pairs =
+        if !two && !ext.contains(sep) && ext.split('|').skip(1).any(|p| at_key(p.as_bytes())) {
+            // Palo Alto documents `|` between attributes; a value may hold one.
+            let mut out = Pairs::new();
+            for part in ext.split('|') {
+                match part.split_once('=') {
+                    Some((k, v)) if at_key(part.as_bytes()) => {
+                        out.push((k, Cow::Borrowed(v.trim())));
+                    }
+                    _ => {
+                        if let Some((_, v)) = out.last_mut() {
+                            let v = v.to_mut();
+                            v.push('|');
+                            v.push_str(part);
+                        }
+                    }
+                }
+            }
+            out
+        } else if ext.contains(sep) {
+            ext.split(sep)
+                .filter_map(|p| p.split_once('='))
+                .map(|(k, v)| (k.trim(), Cow::Borrowed(v.trim())))
+                .collect()
+        } else {
+            pairs(ext)
+        };
     Some(Event {
         vendor: unescape(h[1].trim()),
         product: unescape(h[2].trim()),

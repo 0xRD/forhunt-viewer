@@ -37,7 +37,8 @@ re! {
     URL = r"^(?:(\S+)@)?(\S+) Accessed (?:JAVA )?URL (\S+?):((?:[a-z]+://|/).*)$";
     URL_DENIED = r"^Access denied URL (\S+) SRC (\S+) DEST (\S+)";
     TO_BOX = r"^(TCP|UDP|ICMP|\S+) (?:access (permitted|denied)(?: by ACL)?|request (discarded)) from (\S+) to (\S+)";
-    FROM_TO = r"(?i)(?:\bfrom|\bfor|\bsrc|\bbetween) (?:laddr )?\(?([^\s(),]+)\)?(?: ?\([^)]*\))?(?: on interface \S+)? (?:to|dst|and) ([^\s(),]+)";
+    FROM_TO = r"(?i)(?:\bfrom|\bclient|\bfor|\bsrc|\bbetween) (?:laddr )?\(?([^\s(),]+)\)?(?: ?\([^)]*\))?(?: on interface \S+)? (?:to|dst|dest|and) ([^\s(),]+)";
+    AUTH_USER = r"for (?:admin )?user (\S+) from ([0-9a-fA-F.:]+[0-9a-fA-F])";
     FROM = r"(?i)(?:\bfrom|\bUser IP ?=|\blocal-host|^Begin configuration:|\bIP address:|\bsrc) \(?([^\s(),]+)";
     PROTO = r"(?i)\b(tcp|udp|icmp|gre|esp|igmp|ospf|sctp)\b";
     ON_IF = r"on interface (\S+)";
@@ -196,7 +197,7 @@ fn class(id: u32) -> (&'static str, &'static str) {
         113_005..=113_007 | 113_015 | 113_016 | 113_017 | 113_021 | 113_029..=113_038 => "failure",
         605_004 | 611_102 | 716_039 | 308_001 | 725_014 | 750_003 | 751_011 | 109_006 => "failure",
         109_005 | 109_007 => "success",
-        109_008 | 109_025 | 713_167 => "failure",
+        109_008 | 109_025 | 109_033 | 109_034 | 713_167 => "failure",
         _ => "",
     };
     let cat = match id {
@@ -309,6 +310,13 @@ fn sentence(r: &mut Record, id: u32, msg: &str) {
         733_102 | 733_103 => {
             if let Some(c) = SHUN_LIST.captures(msg) {
                 r.set(F::SrcIp, &c[1]);
+                return;
+            }
+        }
+        109_033 | 109_034 => {
+            if let Some(c) = AUTH_USER.captures(msg) {
+                r.set(F::User, &c[1]);
+                r.src(&c[2]);
                 return;
             }
         }
@@ -440,7 +448,10 @@ fn generic(r: &mut Record, msg: &str) {
         is_ip(a) || !p.is_empty()
     };
     if !r.has(F::SrcIp) {
-        if let Some(c) = FROM_TO.captures(msg).filter(|c| end(&c[1]) && end(&c[2])) {
+        if let Some(c) = FROM_TO
+            .captures(msg)
+            .filter(|c| end(&c[1]) && end(c[2].trim_end_matches('.')))
+        {
             r.src(&c[1]);
             r.dst(c[2].trim_end_matches('.'));
             if let Some(p) = PROTO.captures(msg) {
@@ -593,6 +604,11 @@ pub fn meraki(line: &str, h: &Header) -> Option<Record> {
             r.addr(ip, port, &v);
         }
     }
+    // One port, of the address that was translated.
+    if let Some(p) = take(&mut kv, "translated_port") {
+        let dst = !crate::peek(&kv, "translated_dst_ip").is_empty();
+        r.set(if dst { F::NatDstPort } else { F::NatSrcPort }, &p);
+    }
     r.map(
         &mut kv,
         &[
@@ -601,7 +617,6 @@ pub fn meraki(line: &str, h: &Header) -> Option<Record> {
             (F::Protocol, &["protocol"]),
             (F::NatSrcIp, &["translated_src_ip"]),
             (F::NatDstIp, &["translated_dst_ip"]),
-            (F::NatSrcPort, &["translated_port"]),
             (F::Threat, &["signature", "name"]),
             (F::Url, &["url"]),
             (F::User, &["user_id", "user", "identity"]),

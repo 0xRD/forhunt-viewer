@@ -18,16 +18,36 @@ static PULSE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"- (?:(\S+) - )?\[([0-9a-fA-F.:]+)\] (.*?)\(([^)]*)\)\[([^\]]*)\] - (.*)$").unwrap()
 });
 
+/// True if `mark` (`devid=`) is one of the line's own pairs, not text inside
+/// a quoted value or a URL.
+fn is_top(line: &str, mark: &str) -> bool {
+    let b = line.as_bytes();
+    let (mut quoted, mut at) = (false, 0);
+    line.match_indices(mark).any(|(i, _)| {
+        quoted ^= b[at..i].iter().filter(|c| **c == b'"').count() % 2 == 1;
+        at = i;
+        match i.checked_sub(1).map(|p| b[p]) {
+            None => true,
+            Some(b' ' | b',' | b'\t' | b'>' | b':' | b']' | b';') => !quoted,
+            // FortiAnalyzer quotes whole pairs: `"devid=FG100","..."`.
+            Some(b'"') => i < 2 || matches!(b[i - 2], b',' | b' '),
+            _ => false,
+        }
+    })
+}
+
 pub fn detect(line: &str) -> Option<Product> {
-    let has = |s: &str| line.contains(s);
-    if has("id=firewall") || has("id=sslvpn") {
-        if has(" vpn=") && (has(" realm=") || has(" ivs=") || has(" roles=")) {
+    let has = |s: &str| is_top(line, s);
+    // Always the first pair of these devices.
+    let first = |s: &str| line.find(s).is_some_and(|i| text::leads(line, i));
+    if first("id=firewall") || first("id=sslvpn") {
+        if has("vpn=") && (has("realm=") || has("ivs=") || has("roles=")) {
             return Some(Product::Ivanti);
         }
         if has("startime=") || has("logtype=") || has("stormshield") {
             return Some(Product::Stormshield);
         }
-        if has(" sn=") {
+        if has("sn=") {
             return Some(Product::SonicWall);
         }
     }
@@ -48,7 +68,7 @@ pub fn detect(line: &str) -> Option<Product> {
         return Some(Product::FortiGate);
     }
     // SonicWall with another `id`.
-    if has(" sn=") && has(" fw=") && has(" m=") && has(" pri=") {
+    if has("sn=") && has("fw=") && has("m=") && has("pri=") {
         return Some(Product::SonicWall);
     }
     None
@@ -197,6 +217,7 @@ pub fn forti_fields(r: &mut Record, kv: &mut Pairs) {
     };
     let out = match &*result {
         "success" | "failed" | "failure" => outcome(&result),
+        "negotiate_error" => "failure",
         _ if action.ends_with("-fail") || action == "negotiate_error" => "failure",
         _ if action == "tunnel-up" => "success",
         // Traffic let through whose content a security profile stopped.
@@ -642,15 +663,11 @@ pub fn ivanti(line: &str, h: &Header) -> Option<Record> {
         r.set(F::Message, rest);
     }
     let low = msg.to_ascii_lowercase();
-    if ["fail", "denied", "rejected", "not authenticated"]
-        .iter()
-        .any(|w| low.contains(w))
-    {
+    let said = crate::said(&msg, r.get(F::User));
+    let has = |w: &[&str]| crate::has_word(&said, w);
+    if has(&["fail", "denied", "rejected", "not authenticated", "unsucce"]) {
         r.set(F::Outcome, "failure");
-    } else if ["succe", "session started", "passed on host"]
-        .iter()
-        .any(|w| low.contains(w))
-    {
+    } else if has(&["succe", "session started", "passed on host"]) {
         r.set(F::Outcome, "success");
     }
     if ["authentication ", "login ", "realm restrictions", "logout"]

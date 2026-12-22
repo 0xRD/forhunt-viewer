@@ -986,3 +986,270 @@ fn long_lines_stay_quick() {
     assert!(parse(&format!("CEF:0|v|p|1|1|n|1|{many}")).is_some());
     assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
+
+/// Bugs found by the review of forhunt-viewer.
+#[test]
+fn names_are_not_verdicts() {
+    use F::*;
+    for (l, user) in [
+        (
+            "2026-03-02 10:15:30 - ive - [203.0.113.9] jfaillard(Users)[Role] - AUT24414: Primary authentication successful for jfaillard/LDAP from 203.0.113.9",
+            "jfaillard",
+        ),
+        (
+            "Mar  2 10:15:30 lb1 notice apmd[12]: 01490017:5: /Common/ap:Common:36e6238b: AD agent: Auth (logon attempt:0): authenticate with 'jfaillard' successful",
+            "jfaillard",
+        ),
+        (
+            "Mar  2 10:15:30 wg sessiond[12]: msg_id=\"3E00-0002\" SSL VPN user failsafe@Firebox-DB from 203.0.113.9 logged in assigned virtual IP is 10.0.1.2",
+            "failsafe@Firebox-DB",
+        ),
+        (
+            "Mar  2 10:15:30 srx1 mgd[12]: UI_LOGIN_EVENT: User 'failover' login, class 'j-super-user' [12], ssh-connection '203.0.113.9 5000 192.0.2.1 22', client-mode 'cli'",
+            "failover",
+        ),
+        (
+            r#"<134>1 2026-03-02T10:15:30Z gw1 CheckPoint 26 - [action:"Accept"; origin:"192.0.2.1"; product:"Identity Awareness"; src:"203.0.113.7"; user:"failover user bob"; message_info:"failover user bob"; auth_status:"Successful Login"]"#,
+            "failover user bob",
+        ),
+        (
+            "<134>Mar  2 10:15:30 x CEF:0|Acme|VPN|1|10|login success|3|src=203.0.113.9 suser=jfaillard msg=login success for jfaillard",
+            "jfaillard",
+        ),
+        (
+            "Mar  2 10:15:30 pf openvpn[12]: user 'failover' authenticated",
+            "failover",
+        ),
+    ] {
+        let r = parse(l).unwrap_or_else(|| panic!("{l}"));
+        assert_eq!((r.get(User), r.get(Outcome)), (user, "success"), "{l}");
+    }
+    // A name cannot hide a failure either.
+    for user in ["failed", "fail", "success", "bob", "successful", "Primary"] {
+        let l = format!(
+            "2026-03-02 10:15:30 - ive - [203.0.113.9] {user}(Users)[] - AUT24327: Primary authentication failed for {user}/LDAP from 203.0.113.9"
+        );
+        check(&l, Product::Ivanti, &[(Outcome, "failure")]);
+    }
+    assert_eq!(
+        said("LoginFailed for 'fail' x", "x"),
+        "login failed for    "
+    );
+    assert!(!has_word("unsuccessful", &["succe"]));
+}
+
+#[test]
+fn viewer_review_vendors() {
+    use F::*;
+    let idp = |a: &str| {
+        format!(
+            r#"<14>1 2026-03-02T10:15:30Z srx1 RT_IDP - IDP_ATTACK_LOG_EVENT [junos@2636.1.1.1.2.129 source-address="203.0.113.5" source-port="1" destination-address="192.0.2.1" destination-port="80" action="{a}" attack-name="X"]"#
+        )
+    };
+    for a in ["CLOSE", "CLOSE_CLIENT", "CLOSE_SERVER", "DROP_PACKET"] {
+        check(&idp(a), Product::JuniperSrx, &[(Outcome, "blocked")]);
+    }
+    for url in [
+        "/?id=firewall&logtype=1",
+        "/? id=firewall startime=1 logtype=1",
+        "/ sn=1 fw=1 m=1 pri=1",
+    ] {
+        check(
+            &format!(
+                r#"date=2026-03-02 time=10:15:30 devname="FW" devid="F1" logid="0316013056" type="utm" subtype="webfilter" vd="root" srcip=192.0.2.1 dstip=203.0.113.5 action="blocked" url="{url}""#
+            ),
+            Product::FortiGate,
+            &[(SrcIp, "192.0.2.1"), (Outcome, "blocked")],
+        );
+    }
+    check(
+        r#""date=2026-03-02","time=10:15:30","devname=FW","devid=F1","logid=0000000013","type=traffic","subtype=forward","vd=root","srcip=192.0.2.1","action=accept""#,
+        Product::FortiGate,
+        &[(SrcIp, "192.0.2.1"), (Outcome, "allowed")],
+    );
+    check(
+        r#"<134> 03/02/2026:10:15:30 GMT ns1 0-PPE-0 : default SSLVPN LOGIN 1 0 : Context bob@203.0.113.99 - SessionId: 1 - User bob - Client_ip 203.0.113.99 - Nat_ip "Mapped Ip" - Vserver 192.0.2.5:443 - Browser_type "Mozilla - Client_ip 10.0.0.1 - x" - SSLVPN_client_type ICA"#,
+        Product::NetScaler,
+        &[(SrcIp, "203.0.113.99"), (User, "bob")],
+    );
+    check(
+        r#"<134> 03/01/2024:08:00:00 GMT ns1 0-PPE-0 : default SSLVPN TCPCONNSTAT 1 0 : Context bob@203.0.113.9 - User bob - Client_ip 203.0.113.9 - Vserver 192.0.2.1:443 - Source 203.0.113.9:4000 - Destination 10.1.1.5:3389 - Browser "x - Destination 10.9.9.9:1"#,
+        Product::NetScaler,
+        &[(SrcPort, "4000"), (DstIp, "10.1.1.5"), (DstPort, "3389")],
+    );
+    check(
+        "LEEF:1.0|Palo Alto Networks|PAN-OS Syslog Integration|8.1|trojan(1)|ReceiveTime=2026/03/02 10:15:30|cat=THREAT|devTime=Mar 02 2026 10:15:30 GMT|src=192.0.2.1|dst=203.0.113.5|usrName=bob|action=drop",
+        Product::PanOs,
+        &[
+            (SrcIp, "192.0.2.1"),
+            (DstIp, "203.0.113.5"),
+            (User, "bob"),
+            (Outcome, "blocked"),
+            (Category, "threat"),
+        ],
+    );
+    for d in ["x5E", "0x5e", "^"] {
+        check(
+            &format!("LEEF:2.0|Acme|FW|1|deny|{d}|src=192.0.2.1^dst=192.0.2.2^usrName=bob"),
+            Product::Other,
+            &[(SrcIp, "192.0.2.1"), (DstIp, "192.0.2.2"), (User, "bob")],
+        );
+    }
+    check(
+        "Mar  2 10:15:30 srx1 RT_FLOW: RT_FLOW_SESSION_CREATE: session created 192.0.2.10/5000->198.51.100.7/443 junos-https 203.0.113.1/6000->198.51.100.7/443 src-nat dst-nat 6 web-out trust untrust 1234 N/A(N/A) ge-0/0/1.0",
+        Product::JuniperSrx,
+        &[
+            (Protocol, "tcp"),
+            (Rule, "web-out"),
+            (SrcZone, "trust"),
+            (DstZone, "untrust"),
+            (Outcome, "allowed"),
+        ],
+    );
+    check(
+        "<134>1 1772442930.123 mx1 ip_flow_start src=203.0.113.9 dst=198.51.100.1 protocol=tcp sport=1 dport=443 translated_dst_ip=192.0.2.5 translated_port=8443",
+        Product::Meraki,
+        &[
+            (NatDstIp, "192.0.2.5"),
+            (NatDstPort, "8443"),
+            (NatSrcPort, ""),
+        ],
+    );
+    check(
+        "Mar  2 10:15:30 wg iked[12]: msg_id=\"0203-0001\" IKE phase-1 negotiation from 203.0.113.9:500 to 192.0.2.1:500 failed. Gateway-Endpoint='a' Reason=x",
+        Product::WatchGuard,
+        &[
+            (SrcIp, "203.0.113.9"),
+            (SrcPort, "500"),
+            (DstIp, "192.0.2.1"),
+            (Outcome, "failure"),
+        ],
+    );
+    check(
+        "CEF:0|SonicWall|TZ|7|36|TCP connection dropped|4|src=203.0.113.9 dst=192.0.2.1 msg=TCP connection dropped",
+        Product::SonicWall,
+        &[(Outcome, "blocked")],
+    );
+    check(
+        "Mar  2 10:15:30 lb1 notice tmm[12]: 01580002:5: /Common/ap:Common:36e6238b: allow ACL: /Common/a:0 packet: tcp 203.0.113.9:1 -> 192.0.2.1:443",
+        Product::F5BigIp,
+        &[(Outcome, "allowed"), (SrcIp, "203.0.113.9")],
+    );
+    check(
+        r#"<134>1 2026-03-02T10:15:30Z gw1 CheckPoint 26 - [action:"Accept"; origin:"192.0.2.1"; product:"VPN-1 & FireWall-1"; src:"192.0.2.7"; dst:"203.0.113.5"; xlatesrc:"0.0.0.0"; xlatesport:"0"]"#,
+        Product::CheckPoint,
+        &[(NatSrcIp, ""), (NatSrcPort, ""), (Outcome, "allowed")],
+    );
+}
+
+#[test]
+fn viewer_review_vpn_and_cisco() {
+    use F::*;
+    check(
+        r#"date=2026-03-02 time=10:15:30 devname="FW" devid="F1" logid="0101037124" type="event" subtype="vpn" vd="root" action="negotiate" status="negotiate_error" remip=203.0.113.9"#,
+        Product::FortiGate,
+        &[(Outcome, "failure"), (SrcIp, "203.0.113.9")],
+    );
+    for (m, out, ip, port) in [
+        ("user 'bob' could not authenticate.", "failure", "", ""),
+        ("user 'bob' authenticated", "success", "", ""),
+        (
+            "openvpn server 'ovpns1' user 'bob' address '203.0.113.9:5678' - connected",
+            "success",
+            "203.0.113.9",
+            "5678",
+        ),
+    ] {
+        check(
+            &format!("<37>Mar  2 10:15:30 pf openvpn[12]: {m}"),
+            Product::OpenVpn,
+            &[(User, "bob"), (Outcome, out), (SrcIp, ip), (SrcPort, port)],
+        );
+    }
+    check(
+        "Mar  2 10:15:30 vpn charon: 05[IKE] authentication of 'bob' with EAP failed",
+        Product::StrongSwan,
+        &[(User, "bob"), (Outcome, "failure")],
+    );
+    let asa = |l: &str, want: &[(F, &str)]| check(l, Product::CiscoAsa, want);
+    asa(
+        "Mar 02 2026 10:15:30 fw: %ASA-6-109033: Authentication failed for admin user bob from 203.0.113.9. Interactive challenge processing is not supported for SSH connections",
+        &[(Outcome, "failure"), (User, "bob"), (SrcIp, "203.0.113.9")],
+    );
+    asa(
+        "%ASA-2-106002: tcp Connection denied by outbound list 1 src 192.0.2.1 dest 203.0.113.9",
+        &[(SrcIp, "192.0.2.1"), (DstIp, "203.0.113.9")],
+    );
+    asa(
+        "%ASA-4-402116: IPSEC: Received an ESP packet (SPI= 0x1, sequence number= 0x2) from 203.0.113.9 (user= bob) to 192.0.2.1. The decapsulated inner packet",
+        &[(SrcIp, "203.0.113.9"), (DstIp, "192.0.2.1")],
+    );
+    asa(
+        "%ASA-6-725001: Starting SSL handshake with client outside:203.0.113.9/5000 to 192.0.2.1/443 for TLS session",
+        &[
+            (SrcIp, "203.0.113.9"),
+            (SrcPort, "5000"),
+            (DstIp, "192.0.2.1"),
+            (DstPort, "443"),
+        ],
+    );
+    // Zone names, two-digit offsets, a relay's header before the device's.
+    let text = "%ASA-6-302010: 1 in use, 2 most used";
+    asa(
+        &format!("Mar 02 2026 10:15:30 BST: {text}"),
+        &[(Computer, "")],
+    );
+    let r = asa(
+        &format!("Mar  1 12:00:05 relay Mar 01 2024 17:00:00 fw1 : {text}"),
+        &[(Computer, "fw1")],
+    );
+    assert_eq!(iso(&r), "2024-03-01 17:00:00");
+    let peer =
+        "fw01 openvpn[1]: 203.0.113.9:5000 TLS: Initial packet from [AF_INET]203.0.113.9:5000";
+    for (d, at) in [
+        ("2026-03-01 12:00:00 JST", "2026-03-01 12:00:00"),
+        ("2026-03-02T10:15:30+01", "2026-03-02 09:15:30Z"),
+    ] {
+        let r = check(
+            &format!("{d} {peer}"),
+            Product::OpenVpn,
+            &[(Computer, "fw01"), (SrcIp, "203.0.113.9")],
+        );
+        assert_eq!(iso(&r), at);
+    }
+}
+
+#[test]
+fn viewer_review_other_files() {
+    for l in [
+        "UI_THEME: dark",
+        "2026-03-02 10:15:30 INFO LOGIN_SUCCESS: user bob",
+    ] {
+        assert!(parse(l).is_none(), "{l}");
+    }
+    for head in [
+        ",Time,Message",
+        "Time (UTC+01:00),Host,Message",
+        "Time,Host,Message,",
+        "sep=;\nTime;Host;Message",
+    ] {
+        let t = format!("{head}\n1,{ASA_BUILT}\n2,{ASA_BUILT}\n3,{ASA_DENY}\n");
+        assert!(!sniff(&t), "{head}");
+        assert!(is_export(&t), "{head}");
+    }
+    let json = format!("{{\"m\":\"{ASA_BUILT}\"}}\n").repeat(3);
+    assert!(!sniff(&json) && is_export(&json));
+    for l in ALL {
+        assert!(!is_export(l), "{l}");
+    }
+}
+
+/// Lines whose header a collector took off, and a `|` in a LEEF value.
+#[test]
+fn stripped_headers_and_pipes() {
+    let r = parse("mgd[94759]: UI_AUTH_EVENT: Authenticated user 'bob' assigned to class 'ops'");
+    let r = r.unwrap();
+    assert_eq!((r.product, r.get(F::User)), (Product::JuniperSrx, "bob"));
+    let r = parse("LEEF:1.0|Acme|EP|1|exec|sev=1 src=192.0.2.47 usrName=bob cmd=a | b").unwrap();
+    assert_eq!((r.get(F::SrcIp), r.get(F::User)), ("192.0.2.47", "bob"));
+}

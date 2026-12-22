@@ -27,6 +27,8 @@ re! {
     OVPN_AF = r"\[AF_INET6?\](?:::ffff:)?([0-9a-fA-F.:]+):(\d+)";
     OVPN_USER = r"(?:[Uu]sername '([^']+)'|authentication succeeded for username '([^']+)'|user '([^']+)'|^\[([^\]]+)\] Peer Connection Initiated)";
     OVPN_POOL = r"(?:MULTI: Learn: |primary virtual IP for \S+: |MULTI_sva: pool returned IPv4=)([0-9.]+)";
+    OVPN_ADDRESS = r"\baddress '([0-9a-fA-F.:\[\]]+)'";
+    SWAN_USER = r"\bauthentication of '([^']+)'( \(myself\))?";
     SWAN = r"(?:from|between|===?|\.\.\.) ?([0-9a-fA-F.:]+)\[(\d+)\] (?:to|and) ([0-9a-fA-F.:]+)\[(\d+)\]";
     SWAN_PEER = r"established between ([0-9a-fA-F.:]+)\[([^\]]*)\]\.\.\.([0-9a-fA-F.:]+)\[([^\]]*)\]";
     WEB_LOGIN = r"(?i)(success|fail|error).*?user '([^']*)' from:? ([0-9a-fA-F.:]+)";
@@ -234,8 +236,18 @@ pub fn openvpn(h: &Header) -> Option<Record> {
     if let Some(c) = OVPN_POOL.captures(&text) {
         r.more("AssignedIp", &c[1]);
     }
+    // pfSense: `openvpn server 'a' user 'bob' address '192.0.2.1:5' - connected`.
+    if !r.has(F::SrcIp)
+        && let Some(c) = OVPN_ADDRESS.captures(&text)
+        && let (a, p) = crate::split_addr(&c[1])
+        && is_ip(a)
+    {
+        r.set(F::SrcIp, a);
+        r.set(F::SrcPort, p);
+    }
     let has = |w: &[&str]| w.iter().any(|w| text.contains(w));
     if has(&[
+        "' could not authenticate",
         "AUTH_FAILED",
         "TLS Auth Error",
         "VERIFY ERROR",
@@ -248,7 +260,10 @@ pub fn openvpn(h: &Header) -> Option<Record> {
         "Peer Connection Initiated",
         "authentication succeeded",
         "Initialization Sequence Completed",
-    ]) {
+        "' - connected",
+    ]) || text.starts_with("user '")
+        && text.trim_end_matches('.').ends_with("' authenticated")
+    {
         r.set(F::Outcome, "success");
     }
     Some(r)
@@ -288,11 +303,15 @@ pub fn strongswan(h: &Header) -> Option<Record> {
             r.set(f, &c[i]);
         }
     }
+    if let Some(c) = SWAN_USER.captures(msg).filter(|c| c.get(2).is_none()) {
+        r.or(F::User, &c[1]);
+    }
     if msg.contains(" established ") {
         r.set(F::Outcome, "success");
     } else if msg.contains("AUTH_FAILED")
         || msg.contains("AUTHENTICATION_FAILED")
-        || msg.contains("authentication of") && msg.contains("failed")
+        || msg.contains("authentication of")
+            && crate::has_word(&crate::said(msg, r.get(F::User)), &["failed"])
     {
         r.set(F::Outcome, "failure");
     }

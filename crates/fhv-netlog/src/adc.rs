@@ -127,8 +127,11 @@ pub fn f5(line: &str, h: &Header) -> Option<Record> {
         ] {
             r.set(f, &c[i]);
         }
-        if msg.starts_with("discard ") {
-            r.set(F::Outcome, "blocked");
+        // `allow ACL: ... packet: tcp a -> b`
+        match msg.split(' ').next() {
+            Some("discard" | "reject" | "deny") => r.set(F::Outcome, "blocked"),
+            Some("allow") => r.set(F::Outcome, "allowed"),
+            _ => {}
         }
     }
     // `[SECEV] Request violations: ..., source ip: 192.0.2.1, ...`
@@ -154,14 +157,38 @@ pub fn f5(line: &str, h: &Header) -> Option<Record> {
         r.set(F::BytesSent, &c[1]);
         r.set(F::BytesReceived, &c[2]);
     }
-    let low = msg.to_ascii_lowercase();
+    let low = crate::said(msg, r.get(F::User));
     let auth = low.contains("authenticate") || low.contains("logon");
-    if low.contains("access policy result: logon_deny") || auth && low.contains("fail") {
+    if low.contains("access policy result: logon_deny")
+        || auth && crate::has_word(&low, &["fail", "unsucce"])
+    {
         r.set(F::Outcome, "failure");
-    } else if auth && low.contains("success") || low.contains("access policy result: ") {
+    } else if auth && crate::has_word(&low, &["success"]) || low.contains("access policy result: ")
+    {
         r.set(F::Outcome, "success");
     }
     Some(r)
+}
+
+/// The parts between ` - ` or ` --> `, but not those inside quotes.
+fn unquoted_parts(s: &str) -> Vec<&str> {
+    let b = s.as_bytes();
+    let (mut out, mut from, mut i, mut quoted) = (Vec::new(), 0, 0, false);
+    while i < b.len() {
+        quoted ^= b[i] == b'"';
+        let sep = [" - ", " --> "]
+            .iter()
+            .find(|p| b[i..].starts_with(p.as_bytes()));
+        if let Some(p) = sep.filter(|_| !quoted) {
+            out.push(&s[from..i]);
+            i += p.len();
+            from = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push(&s[from..]);
+    out
 }
 
 /// `date host 0-PPE-0 : default FEATURE EVENT id 0 : Name value - Name value`.
@@ -181,9 +208,17 @@ pub fn netscaler(line: &str, h: &Header) -> Option<Record> {
     r.set(F::LogType, feature);
     r.set(F::MsgId, event);
     r.set(F::Action, event);
-    let body = c[8].trim().trim_matches('"');
+    let body = c[8].trim();
+    let body = body
+        .strip_prefix('"')
+        .and_then(|b| b.strip_suffix('"'))
+        .filter(|b| !b.contains('"'))
+        .unwrap_or(body);
     r.set(F::Message, body);
-    for part in body.replace(" --> ", " - ").split(" - ") {
+    // What the client sent (its browser) comes last: of a name given twice,
+    // the first value counts.
+    let mut seen: Vec<&str> = Vec::new();
+    for part in unquoted_parts(body) {
         let part = part.trim();
         let mut words = part.splitn(2, ' ');
         let (mut k, mut v) = (
@@ -197,6 +232,15 @@ pub fn netscaler(line: &str, h: &Header) -> Option<Record> {
             (k, v) = (a, b.trim());
         }
         let v = v.trim_matches('"').trim();
+        if matches!(
+            k,
+            "Client_ip" | "ClientIP" | "Remote_ip" | "ClientPort" | "Source" | "Destination"
+        ) {
+            if seen.contains(&k) {
+                continue;
+            }
+            seen.push(k);
+        }
         match k {
             "User" => r.or(
                 F::User,
