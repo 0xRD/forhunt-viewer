@@ -435,6 +435,54 @@ fn aws_lookup_events_and_services() {
     assert_eq!(records(one), [one]);
 }
 
+/// What a column shows is not repeated; anything else is in `Fields`.
+#[test]
+fn fields_have_what_no_column_shows() {
+    let e = read(
+        r#"{"CreationTime":"2026-03-02T10:15:30","Operation":"X","RecordType":6,"ClientIP":"203.0.113.9","clientip":"198.51.100.7","Operation":"Y"}"#,
+    );
+    is(&e, &[(C::SrcIp, "203.0.113.9"), (C::Action, "X")]);
+    assert_eq!(e.fields, r#"{"clientip":"198.51.100.7","Operation":"Y"}"#);
+    let e = read(
+        r#"{"category":"SignInLogs","time":"2026-03-02T10:15:30Z","operationName":"Sign-in activity","resultType":"50126","location":"US","properties":{"status":{"errorCode":0},"location":{"city":"Paris","countryOrRegion":"FR"}}}"#,
+    );
+    is(&e, &[(C::Outcome, "success"), (C::Location, "FR, Paris")]);
+    assert!(e.fields.contains(r#""resultType":"50126","location":"US""#));
+}
+
+#[test]
+fn aws_failures_without_a_code() {
+    let e = trail(
+        "{}",
+        r#""eventSource":"signin.amazonaws.com","eventName":"UserAuthentication","errorMessage":"Failed authentication""#,
+    );
+    is(&e, &[(C::Outcome, "failure"), (C::ErrorCode, "")]);
+    let e = |r: &str| {
+        trail(
+            "{}",
+            &format!(
+                r#""eventSource":"sso.amazonaws.com","eventName":"CredentialVerification","eventType":"AwsServiceEvent","serviceEventDetails":{{"CredentialVerification":"{r}"}}"#
+            ),
+        )
+    };
+    is(&e("Failure"), &[(C::Outcome, "failure")]);
+    is(&e("Success"), &[(C::Outcome, "success")]);
+}
+
+/// Keys that are data: not every one is counted, and that is said.
+#[test]
+fn names_without_end() {
+    let mut n = Names::default();
+    for i in 0..3 {
+        let one: Vec<String> = (0..40_000)
+            .map(|k| format!("\"{i}-{k}\":{{\"time\":\"2026-03-02T10:15:30Z\"}}"))
+            .collect();
+        n.add(&parse(&format!("{{{}}}", one.join(","))).unwrap());
+    }
+    let c = n.columns();
+    assert!(c.full && c.more == 100_000 - MAX);
+}
+
 #[test]
 fn any_json_as_a_table() {
     let rows = [

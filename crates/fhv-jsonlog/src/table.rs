@@ -99,6 +99,8 @@ fn member<'x>(name: Cow<'x, str>, v: &'x Value, out: &mut Vec<(Cow<'x, str>, Cow
 pub const MAX: usize = 250;
 /// Names counted: a file with keys that are data (ids) has no end of them.
 const NAMES: usize = 100_000;
+/// Names of times tried on each record.
+const TRIED: usize = 20;
 
 /// What the columns are, learned from every record.
 #[derive(Default)]
@@ -106,6 +108,8 @@ pub struct Names {
     /// Name to number of records with a value, of times, and its place.
     seen: HashMap<String, (u64, u64, u64)>,
     records: u64,
+    /// There are more names than are counted.
+    full: bool,
 }
 
 impl Names {
@@ -122,6 +126,8 @@ impl Names {
             } else if self.seen.len() < NAMES {
                 let place = self.seen.len() as u64;
                 self.seen.insert(k.into_owned(), (1, time, place));
+            } else {
+                self.full = true;
             }
         }
     }
@@ -129,6 +135,7 @@ impl Names {
     /// Adds what a later part of the file has.
     pub fn merge(&mut self, o: Names) {
         self.records += o.records;
+        self.full |= o.full;
         let mut new: Vec<_> = o.seen.into_iter().collect();
         new.sort_by_key(|(_, c)| c.2);
         for (k, (n, t, _)) in new {
@@ -138,6 +145,8 @@ impl Names {
                 c.1 += t;
             } else if self.seen.len() < NAMES {
                 self.seen.insert(k, (n, t, place));
+            } else {
+                self.full = true;
             }
         }
     }
@@ -149,8 +158,11 @@ impl Names {
             .filter(|(_, c)| c.1 > 0)
             .map(|(k, c)| (k.clone(), c.1))
             .collect();
-        // The one most records have, then the best name.
-        times.sort_by_key(|(k, n)| (std::cmp::Reverse(*n), rank(k)));
+        // The best name, unless few records have it: one record without its
+        // `timestamp` does not move all the others to `created`.
+        let most = times.iter().map(|(_, n)| *n).max().unwrap_or(0);
+        times.sort_by_key(|(k, n)| (*n * 2 < most, rank(k), std::cmp::Reverse(*n)));
+        times.truncate(TRIED);
         let mut all: Vec<_> = self.seen.into_iter().collect();
         let total = all.len();
         all.sort_by_key(|(_, c)| (std::cmp::Reverse(c.0), c.2));
@@ -162,6 +174,7 @@ impl Names {
             names,
             times: times.into_iter().map(|(k, _)| k).collect(),
             more: total.saturating_sub(MAX),
+            full: self.full,
         }
     }
 }
@@ -173,10 +186,14 @@ pub struct Columns {
     times: Vec<String>,
     /// Members without a column.
     pub more: usize,
+    /// There are more than that: they were not all counted.
+    pub full: bool,
 }
 
 pub struct Row {
     pub stamp: Option<Stamp>,
+    /// The member the time is from, if not [`Columns::time`].
+    pub other: Option<String>,
     pub cells: Vec<String>,
     /// Members without a column, as JSON.
     pub fields: String,
@@ -202,12 +219,13 @@ impl Columns {
                 _ => more.push((k.clone(), Value::Str(v.clone()))),
             }
         }
-        let stamp = self.times.iter().find_map(|t| {
+        let time = self.times.iter().enumerate().find_map(|(i, t)| {
             let (_, v) = flat.iter().find(|(k, _)| k == t)?;
-            crate::when(v)
+            Some((i, t, crate::when(v)?))
         });
         Row {
-            stamp,
+            stamp: time.map(|(_, _, s)| s),
+            other: time.filter(|(i, ..)| *i > 0).map(|(_, t, _)| t.clone()),
             cells,
             fields: if more.is_empty() {
                 String::new()

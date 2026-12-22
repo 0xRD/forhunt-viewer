@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use fhv_jsonlog::cloud::{self, C, Event};
 use fhv_jsonlog::split::{Shape, Splitter};
 use fhv_jsonlog::table::{Columns, MAX, Names};
-use fhv_jsonlog::{Kind, audit, record, sniff, value};
+use fhv_jsonlog::{Dates, Kind, record, sniff, split, value};
 use fhv_netlog::time::Stamp;
 use rayon::prelude::*;
 
@@ -36,15 +36,10 @@ pub fn kind(path: &Path) -> Option<Kind> {
     }
     let mut found = None;
     for size in HEADS {
-        let f = std::fs::File::open(path).ok()?;
-        let mut head = Vec::new();
-        // An error after some bytes (a truncated .gz) still leaves a start.
-        let _ = text_of(BufReader::new(f), path)
-            .take(size as u64)
-            .read_to_end(&mut head);
+        let head = start(path, size);
         let whole = head.len() < size;
         found = sniff(&head, whole);
-        let sure = found.as_ref().is_none_or(|k| k.cloud || k.log);
+        let sure = found.as_ref().is_none_or(|k| k.sure && (k.cloud || k.log));
         if whole || sure {
             break;
         }
@@ -52,15 +47,21 @@ pub fn kind(path: &Path) -> Option<Kind> {
     found
 }
 
+/// The first `size` bytes of a file.
+fn start(path: &Path, size: usize) -> Vec<u8> {
+    let mut head = Vec::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        // An error after some bytes (a truncated .gz) still leaves a start.
+        let _ = text_of(BufReader::with_capacity(size.min(1 << 16), f), path)
+            .take(size as u64)
+            .read_to_end(&mut head);
+    }
+    head
+}
+
 /// A cheap look first: folders of evidence hold thousands of other files.
 fn may_be(path: &Path) -> bool {
-    let Ok(f) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut head = Vec::new();
-    let _ = text_of(BufReader::with_capacity(4096, f), path)
-        .take(4096)
-        .read_to_end(&mut head);
+    let head = start(path, 4096);
     let text = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&head);
     matches!(text.trim_ascii_start().first(), Some(b'{' | b'['))
         || text
@@ -93,6 +94,10 @@ struct Stats {
     unknown: u64,
     no_zone: u64,
     no_time: u64,
+    /// Their time is not from the field most records have it in.
+    other_time: u64,
+    /// Rows of a CSV with more cells than its header.
+    long: u64,
     products: HashMap<&'static str, u64>,
 }
 
@@ -103,6 +108,8 @@ impl Stats {
         self.unknown += o.unknown;
         self.no_zone += o.no_zone;
         self.no_time += o.no_time;
+        self.other_time += o.other_time;
+        self.long += o.long;
         for (p, n) in o.products {
             *self.products.entry(p).or_default() += n;
         }
@@ -146,6 +153,20 @@ impl Stats {
         }
         if self.no_time > 0 {
             out.push(format!("{} of {all} records have no time", self.no_time));
+        }
+        if self.other_time > 0 {
+            out.push(format!(
+                "{} of {all} records have their time from another field than the others \
+                 (TimeNote column)",
+                self.other_time
+            ));
+        }
+        if self.long > 0 {
+            out.push(format!(
+                "{} of {all} rows have more cells than the header: a quote or a separator is \
+                 where it should not be, check them in the original file",
+                self.long
+            ));
         }
         out
     }
@@ -288,6 +309,15 @@ fn records(
             ));
         }
     }
+    let beside = s.beside();
+    if !beside.is_empty() {
+        warnings.push(format!(
+            "{}: the records are those of a list; what stands beside it in the file is not \
+             shown: {}",
+            p.display(),
+            beside.join(", ")
+        ));
+    }
     if !damaged && !s.closed() {
         warnings.push(format!(
             "{}: the file stops before its end, or a record is damaged: what follows it is in \
@@ -303,21 +333,11 @@ fn breaks(b: &[u8]) -> u64 {
 }
 
 /// The shape of each file; one not recognised was opened on request.
-fn shapes(inputs: &[PathBuf], warnings: &mut Vec<String>) -> Vec<Shape> {
-    let all: Vec<Shape> = inputs
+fn shapes(inputs: &[PathBuf]) -> Vec<Shape> {
+    inputs
         .par_iter()
         .map(|p| kind(p).map_or(Shape::Lines, |k| k.shape))
-        .collect();
-    for (p, s) in inputs.iter().zip(&all) {
-        if let Some(name) = s.loose() {
-            warnings.push(format!(
-                "{}: the records are those of the list \"{name}\"; what is beside it in the file \
-                 is not shown",
-                p.display()
-            ));
-        }
-    }
-    all
+        .collect()
 }
 
 fn create(out: &Path, head: &[&str]) -> Result<BufWriter<std::fs::File>, String> {
@@ -361,15 +381,26 @@ fn rows(
     Ok(())
 }
 
-/// The columns every row ends with.
-fn tail(out: &mut Vec<u8>, fields: &str, note: &str, file: &str, line: u64, raw: &str) {
+/// The columns every row ends with. A `damaged` record is given as it is:
+/// where its strings end is not known.
+fn tail(
+    out: &mut Vec<u8>,
+    (fields, note): (&str, &str),
+    (file, line): (&str, u64),
+    raw: &str,
+    damaged: bool,
+) {
     cell(out, fields);
     out.push(b',');
     cell(out, note);
     out.push(b',');
     cell(out, file);
     let _ = write!(out, ",{line},");
-    cell(out, &value::one_line(raw));
+    if damaged {
+        cell(out, raw);
+    } else {
+        cell(out, &value::one_line(raw));
+    }
     out.push(b'\n');
 }
 
@@ -384,12 +415,12 @@ fn write_cloud(
     head.extend(["Fields", "TimeNote", "File", "Line", "Raw"]);
     let mut w = create(out, &head)?;
     let (mut stats, mut warnings) = (Stats::default(), Vec::new());
-    let shapes = shapes(inputs, &mut warnings);
-    for (p, shape) in inputs.iter().zip(&shapes) {
+    for (p, shape) in inputs.iter().zip(&shapes(inputs)) {
         let file = p.display().to_string();
+        let export = Export::new(p, shape);
         records(p, shape, done, cancel, &mut warnings, |found| {
             rows(&mut w, out, found, &mut stats, |out, text, line, stats| {
-                cloud_row(out, shape, text, (&file, line), stats)
+                cloud_row(out, export.as_ref(), text, (&file, line), stats)
             })
         })?;
     }
@@ -403,13 +434,16 @@ fn write_cloud(
 
 fn cloud_row(
     out: &mut Vec<u8>,
-    shape: &Shape,
+    export: Option<&Export>,
     text: &str,
-    (file, line): (&str, u64),
+    at: (&str, u64),
     stats: &mut Stats,
 ) {
-    let raw = audit(shape, text);
-    let v = value::parse(record(&raw));
+    let cells = export.map(|e| e.cells(text));
+    let own = cells.as_ref().zip(export).and_then(|(c, e)| c.get(e.audit));
+    // Without its record a row is shown whole.
+    let raw = own.filter(|c| !c.trim().is_empty()).map_or(text, |c| c);
+    let v = value::parse(record(raw));
     let e = v.as_ref().and_then(cloud::event);
     if v.is_none() {
         stats.unread += 1;
@@ -417,11 +451,10 @@ fn cloud_row(
         stats.unknown += 1;
     }
     let mut stamp = e.as_ref().and_then(|e| e.stamp);
-    let mut said = None;
-    if v.is_none() {
-        // Excel cuts long cells: the other columns still say the most.
-        said = beside(shape, text);
-        stamp = said.as_ref().and_then(|s| fhv_jsonlog::when(&s[0]));
+    // Excel cuts long cells: the other columns still say the most.
+    let said = export.zip(cells.as_ref()).filter(|_| v.is_none());
+    if let Some((x, cells)) = said {
+        stamp = x.time(cells);
     }
     let mut fields = String::new();
     match (&e, &v) {
@@ -434,6 +467,16 @@ fn cloud_row(
         }
         _ => {}
     }
+    if let (Some(x), Some(cells)) = (export, &cells) {
+        stats.long += u64::from(cells.len() > x.names.len());
+        if let Some(more) = fhv_jsonlog::beside(&x.names, cells, v.as_ref()) {
+            // One JSON object in the cell.
+            fields = match fields.strip_suffix('}') {
+                Some(f) if f.len() > 1 => format!("{f},\"(other columns)\":{more}}}"),
+                _ => format!("{{\"(other columns)\":{more}}}"),
+            };
+        }
+    }
     let note = stats.time(out, stamp);
     out.push(b',');
     if let Some(Event { source, .. }) = &e {
@@ -444,32 +487,59 @@ fn cloud_row(
         out.push(b',');
         match (&e, &said) {
             (Some(e), _) => cell(out, e.get(*c)),
-            (None, Some(s)) if *c == C::User => cell(out, &s[1]),
-            (None, Some(s)) if *c == C::Action => cell(out, &s[2]),
+            (None, Some((x, cells))) if *c == C::User => cell(out, x.get(cells, x.user)),
+            (None, Some((x, cells))) if *c == C::Action => cell(out, x.get(cells, x.action)),
             _ => {}
         }
     }
     out.push(b',');
-    tail(out, &fields, note, file, line, &raw);
+    tail(out, (&fields, note), at, raw, v.is_none());
 }
 
-/// Time, user and operation in the other columns of an audit export.
-fn beside(shape: &Shape, text: &str) -> Option<[String; 3]> {
-    let Shape::Csv(sep, names) = shape else {
-        return None;
-    };
-    let cells = fhv_jsonlog::split::cells(text, *sep);
-    let get = |wanted: [&str; 2]| {
-        let i = names
-            .iter()
-            .position(|n| wanted.iter().any(|w| n.trim().eq_ignore_ascii_case(w)));
-        i.and_then(|i| cells.get(i)).cloned().unwrap_or_default()
-    };
-    Some([
-        get(["CreationDate", "CreationTime"]),
-        get(["UserIds", "UserId"]),
-        get(["Operations", "Operation"]),
-    ])
+/// The other columns of an audit export.
+struct Export {
+    sep: u8,
+    names: Vec<String>,
+    audit: usize,
+    date: Option<usize>,
+    user: Option<usize>,
+    action: Option<usize>,
+    order: Option<Dates>,
+}
+
+impl Export {
+    fn new(p: &Path, shape: &Shape) -> Option<Export> {
+        let Shape::Csv(sep, names) = shape else {
+            return None;
+        };
+        let of = |wanted: [&str; 2]| {
+            let is = |n: &String| wanted.iter().any(|w| n.trim().eq_ignore_ascii_case(w));
+            names.iter().position(is)
+        };
+        let date = of(["CreationDate", "CreationTime"]);
+        Some(Export {
+            sep: *sep,
+            audit: names.iter().position(|n| split::is_audit(n))?,
+            date,
+            user: of(["UserIds", "UserId"]),
+            action: of(["Operations", "Operation"]),
+            order: date.and_then(|d| fhv_jsonlog::dates(shape, &start(p, HEADS[1]), d)),
+            names: names.clone(),
+        })
+    }
+
+    fn cells(&self, text: &str) -> Vec<String> {
+        split::cells(text, self.sep)
+    }
+
+    fn get<'a>(&self, cells: &'a [String], i: Option<usize>) -> &'a str {
+        i.and_then(|i| cells.get(i)).map_or("", |c| c.trim())
+    }
+
+    fn time(&self, cells: &[String]) -> Option<Stamp> {
+        let t = self.get(cells, self.date);
+        fhv_jsonlog::when(t).or_else(|| fhv_jsonlog::short(t, self.order?))
+    }
 }
 
 /// Column names of ours: a field with the same name is shown as `(log)`.
@@ -482,7 +552,7 @@ fn write_table(
     cancel: &AtomicBool,
 ) -> Result<Written, String> {
     let mut warnings = Vec::new();
-    let shapes = shapes(inputs, &mut warnings);
+    let shapes = shapes(inputs);
     let mut names = Names::default();
     for (p, shape) in inputs.iter().zip(&shapes) {
         // The second reading says the same again.
@@ -506,17 +576,17 @@ fn write_table(
         })?;
     }
     let columns = names.columns();
-    let shown: Vec<String> = columns
-        .names
-        .iter()
-        .map(|n| {
-            if OURS.iter().any(|o| o.eq_ignore_ascii_case(n)) {
-                format!("{n} (log)")
-            } else {
-                n.clone()
+    let taken = |n: &str| OURS.iter().any(|o| o.eq_ignore_ascii_case(n));
+    let mut shown: Vec<String> = columns.names.clone();
+    for i in 0..shown.len() {
+        if taken(&shown[i]) {
+            let mut n = format!("{} (log)", shown[i]);
+            while shown.contains(&n) {
+                n.push('\'');
             }
-        })
-        .collect();
+            shown[i] = n;
+        }
+    }
     let mut head = vec!["TimeCreated"];
     head.extend(shown.iter().map(|n| &**n));
     head.extend(&OURS[1..]);
@@ -531,16 +601,17 @@ fn write_table(
         })?;
     }
     w.flush().map_err(|e| at(out, e))?;
+    let more_than = if columns.full { "more than " } else { "" };
     if columns.more > 0 {
         warnings.push(format!(
-            "{} rarer fields have no column of their own (the {MAX} most common do): they are in \
+            "{more_than}{} rarer fields have no column of their own (the {MAX} most common do): they are in \
              the Fields column",
             columns.more
         ));
     }
     warnings.extend(stats.warnings());
     let mut summary = format!(
-        "{}, {} fields",
+        "{}, {more_than}{} fields",
         shapes[0].name(),
         shown.len() + columns.more
     );
@@ -550,16 +621,17 @@ fn write_table(
     Ok((stats.rows, summary, warnings))
 }
 
-fn table_row(
-    out: &mut Vec<u8>,
-    columns: &Columns,
-    raw: &str,
-    (file, line): (&str, u64),
-    stats: &mut Stats,
-) {
+fn table_row(out: &mut Vec<u8>, columns: &Columns, raw: &str, at: (&str, u64), stats: &mut Stats) {
     let row = value::parse(record(raw)).map(|v| columns.row(&v));
     stats.unread += u64::from(row.is_none());
-    let note = stats.time(out, row.as_ref().and_then(|r| r.stamp));
+    let mut note = stats
+        .time(out, row.as_ref().and_then(|r| r.stamp))
+        .to_string();
+    if let Some(other) = row.as_ref().and_then(|r| r.other.as_deref()) {
+        stats.other_time += 1;
+        let sep = if note.is_empty() { "" } else { "; " };
+        note.push_str(&format!("{sep}time from \"{other}\""));
+    }
     for i in 0..columns.names.len() {
         out.push(b',');
         if let Some(r) = &row {
@@ -568,7 +640,7 @@ fn table_row(
     }
     out.push(b',');
     let fields = row.as_ref().map_or("", |r| &r.fields);
-    tail(out, fields, note, file, line, raw);
+    tail(out, (fields, &note), at, raw, row.is_none());
 }
 
 #[cfg(test)]

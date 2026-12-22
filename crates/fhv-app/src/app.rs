@@ -426,7 +426,11 @@ impl App {
             (self.active, self.iocs.front) = (i, false);
             return true;
         }
-        match Tab::open(path, &self.cache_dir) {
+        // Written by us, also when a session opens it again. A field of a log
+        // can have a number for a name, which looks like a row of data.
+        let ours = path.starts_with(self.cache_dir.join("jsonlog"));
+        let dialect = ours.then(fhv_engine::Dialect::default);
+        match Tab::open(path, &self.cache_dir, dialect) {
             Ok(mut t) => {
                 self.apply_prefs(&mut t);
                 self.tabs.push(t);
@@ -857,7 +861,7 @@ impl App {
         let mut d = old.table.dialect;
         d.header = header;
         d.delim = delim;
-        match Tab::open_with(&old.path.clone(), &self.cache_dir, Some(d)) {
+        match Tab::open(&old.path.clone(), &self.cache_dir, Some(d)) {
             Ok(mut t) => {
                 t.origin = old.origin.clone();
                 t.inputs = old.inputs.clone();

@@ -274,13 +274,9 @@ fn initial_width(name: &str) -> f32 {
 }
 
 impl Tab {
-    pub fn open(path: &Path, cache: &Path) -> anyhow::Result<Tab> {
-        Self::open_with(path, cache, None)
-    }
-
     /// Opens with a given dialect (header on/off, delimiter) instead of the
     /// detected one.
-    pub fn open_with(
+    pub fn open(
         path: &Path,
         cache: &Path,
         dialect: Option<fhv_engine::Dialect>,

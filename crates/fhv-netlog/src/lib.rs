@@ -599,10 +599,25 @@ fn has_word(text: &str, words: &[&str]) -> bool {
 
 /// Which product wrote this line; `None` for anything else.
 pub fn detect(line: &str) -> Option<Product> {
-    match web::parse(line) {
+    match web(line) {
         Some(r) => Some(r.product),
         None => detect_network(line),
     }
+}
+
+/// Reads a line of a web server or proxy. An event in CEF or LEEF is not
+/// one, even if its message quotes one.
+fn web(line: &str) -> Option<Record> {
+    let events = |s: &str| s.starts_with("CEF:") || s.starts_with("LEEF:");
+    if (line.contains("CEF:") || line.contains("LEEF:"))
+        && (events(line)
+            || line.split_once(' ').is_some_and(|(_, s)| events(s))
+            || events(text::header(line).body))
+        && (text::cef(line).is_some() || text::leef(line).is_some())
+    {
+        return None;
+    }
+    web::parse(line)
 }
 
 /// Firewalls and VPNs.
@@ -646,7 +661,7 @@ pub fn parse(line: &str) -> Option<Record> {
     let line = line.trim_start_matches('\u{feff}').trim();
     // First: these are read from the start of the line, and a URL may hold
     // anything.
-    if let Some(r) = web::parse(line) {
+    if let Some(r) = web(line) {
         return Some(r.finish());
     }
     let p = detect_network(line)?;

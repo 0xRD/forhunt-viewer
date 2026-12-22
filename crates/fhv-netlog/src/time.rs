@@ -366,8 +366,38 @@ pub fn slashed(s: &str, month: Option<u32>) -> Option<(Stamp, &str)> {
     Some((st, c.0))
 }
 
+/// `3/25/2021 12:36:42 PM` or `25/03/2021 12:36:42`; the caller knows the
+/// order.
+pub fn short(s: &str, day_first: bool) -> Option<Stamp> {
+    let mut c = Cur(s);
+    let a = c.num(1, 2)? as u32;
+    let sep = c.any(&['/', '.', '-'])?;
+    let b = c.num(1, 2)? as u32;
+    c.any(&[sep])?;
+    let y = c.num(4, 4)?;
+    c.any(&[',']);
+    c.spaces();
+    let (mut tod, nanos) = c.tod()?;
+    // Newer versions of Windows put a narrow space before AM.
+    match c.0.trim().to_ascii_uppercase().as_str() {
+        "" => {}
+        half @ ("AM" | "PM") => {
+            let h = tod / 3600;
+            if !(1..=12).contains(&h) {
+                return None;
+            }
+            tod += (h % 12 - h) * 3600 + if half == "PM" { 12 * 3600 } else { 0 };
+        }
+        _ => return None,
+    }
+    let (m, d) = if day_first { (b, a) } else { (a, b) };
+    stamp(Some(y), m, d, (tod, nanos))
+}
+
 /// Seconds, milliseconds, microseconds or nanoseconds since 1970, by their
-/// number of digits, with an optional fraction.
+/// number of digits, with an optional fraction. 18 digits are a Windows
+/// FILETIME (100 ns since 1601): as nanoseconds they would all be in the
+/// 1970s.
 pub fn epoch(s: &str) -> Option<Stamp> {
     let (int, frac) = s.split_once('.').unwrap_or((s, ""));
     if !(9..=19).contains(&int.len())
@@ -381,7 +411,17 @@ pub fn epoch(s: &str) -> Option<Stamp> {
         9..=10 => 1,
         12..=13 => 1_000,
         15..=16 => 1_000_000,
-        18..=19 => 1_000_000_000,
+        // To 2057, when it gets one more digit.
+        18 => {
+            let v = v - 116_444_736_000_000_000;
+            return (v >= 0).then(|| Stamp {
+                secs: v / 10_000_000,
+                nanos: (v % 10_000_000) as u32 * 100,
+                offset: Some(0),
+                year: true,
+            });
+        }
+        19 => 1_000_000_000,
         _ => return None,
     };
     let mut nanos = (v % unit) * (1_000_000_000 / unit);
@@ -432,6 +472,11 @@ mod tests {
             "2024-03-01 12:00:00.123456789"
         );
         assert_eq!(epoch("1709294400.5").unwrap().nanos, 500_000_000);
+        assert_eq!(
+            epoch("134168816000000000").unwrap().text(),
+            "2026-03-01 23:33:20"
+        );
+        assert_eq!(epoch("100000000000000000"), None);
         // Ambiguous zone names stay unknown.
         assert_eq!(zone("IST"), None);
         assert_eq!(zone("-0600"), Some(-21_600));
@@ -446,6 +491,26 @@ mod tests {
         );
         assert_eq!(t("10/06/2024:14:03:23 GMT", Some(6)), "2024-06-10 14:03:23");
         assert_eq!(t("28/01/2026:14:14:14", None), "2026-01-28 14:14:14");
+    }
+
+    #[test]
+    fn short_dates() {
+        let t = |s: &str, day| short(s, day).map(|t| t.text());
+        let is = |s: &str| Some(s.to_string());
+        assert_eq!(t("3/2/2026 12:05:06 PM", false), is("2026-03-02 12:05:06"));
+        assert_eq!(
+            t("3/2/2026 12:05:06\u{202f}AM", false),
+            is("2026-03-02 00:05:06")
+        );
+        assert_eq!(t("02/03/2026 15:05:06", true), is("2026-03-02 15:05:06"));
+        for s in [
+            "3/25/2026 13:05:06 PM",
+            "3/2/26 1:05:06",
+            "3/2/2026 1:05:06 x",
+        ] {
+            assert_eq!(t(s, false), None, "{s}");
+        }
+        assert_eq!(t("3/25/2026 1:05:06 PM", true), None);
     }
 
     #[test]

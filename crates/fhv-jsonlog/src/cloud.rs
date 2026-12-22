@@ -207,8 +207,9 @@ pub fn event(v: &Value) -> Option<Event> {
 struct Build<'a, 'v> {
     v: &'a Value<'v>,
     e: Event,
-    /// Members whose whole value has a column.
-    used: Vec<&'static str>,
+    /// The members at the top whose whole value has a column, by their
+    /// place: the same name can come twice.
+    used: Vec<usize>,
 }
 
 /// Not a value: what services write for "none".
@@ -230,6 +231,17 @@ impl<'a, 'v> Build<'a, 'v> {
         }
     }
 
+    /// The member read under this name has a column. One inside another
+    /// stays in `Fields` with the rest of it.
+    fn shown(&mut self, name: &str) {
+        if let Value::Obj(m) = self.v
+            && !name.contains('.')
+        {
+            self.used
+                .extend(m.iter().position(|(k, _)| k.eq_ignore_ascii_case(name)));
+        }
+    }
+
     /// The first of these members with a value; one at the top is not
     /// repeated in `Fields`.
     fn from(&mut self, c: C, names: &[&'static str]) {
@@ -240,8 +252,8 @@ impl<'a, 'v> Build<'a, 'v> {
             let v = self.v;
             if let Some(x) = v.at(n) {
                 self.set(c, &x.cell());
-                if !self.e.get(c).is_empty() && !n.contains('.') {
-                    self.used.push(n);
+                if !self.e.get(c).is_empty() {
+                    self.shown(n);
                 }
             }
         }
@@ -259,14 +271,14 @@ impl<'a, 'v> Build<'a, 'v> {
                     && ip.to_string() == self.e.get(C::SrcIp)
                     && port.is_empty()
                 {
-                    self.used.push(n);
+                    self.shown(n);
                 }
                 continue;
             }
             if let Some((ip, port)) = address(x.text()) {
                 self.set(C::SrcIp, &ip.to_string());
                 self.set(C::SrcPort, port);
-                self.used.push(n);
+                self.shown(n);
             }
         }
     }
@@ -283,7 +295,7 @@ impl<'a, 'v> Build<'a, 'v> {
                     t.offset = Some(0);
                 }
                 self.e.stamp = Some(t);
-                self.used.push(n);
+                self.shown(n);
                 return;
             }
         }
@@ -298,8 +310,9 @@ impl<'a, 'v> Build<'a, 'v> {
         let Value::Obj(m) = self.v else { return };
         let kept: Members = m
             .iter()
-            .filter(|(k, v)| !v.is_empty() && !self.used.iter().any(|u| k.eq_ignore_ascii_case(u)))
-            .map(|(k, v)| (k.clone(), named(v)))
+            .enumerate()
+            .filter(|(i, (_, v))| !v.is_empty() && !self.used.contains(i))
+            .map(|(_, (k, v))| (k.clone(), named(v)))
             .collect();
         if !kept.is_empty() {
             self.e.fields = Value::Obj(kept).json();
@@ -475,8 +488,8 @@ fn m365(b: &mut Build) {
     b.from(C::Tenant, &["OrganizationName", "OrganizationId"]);
     let kind = record_type(kind).unwrap_or(kind);
     b.set(C::LogType, &join(&[load, kind], " / "));
-    b.used.push("Workload");
-    b.used.push("RecordType");
+    b.shown("Workload");
+    b.shown("RecordType");
 }
 
 fn join(parts: &[&str], sep: &str) -> String {
@@ -655,10 +668,12 @@ fn entra(b: &mut Build) {
                 b.set(C::ErrorCode, code);
             }
         }
-        b.used.push("resultType");
+        if b.text("resultType") == code {
+            b.shown("resultType");
+        }
         b.set(C::Action, "Sign-in");
         if matches!(b.text("operationName"), "Sign-in activity" | "") {
-            b.used.push("operationName");
+            b.shown("operationName");
         }
     } else {
         let audit = b.e.source == Source::EntraAudit;
@@ -773,8 +788,8 @@ fn entra(b: &mut Build) {
     };
     let city = place(["properties.location.city", "location.city"]);
     b.set(C::Location, &join(&[country, city], ", "));
-    if sign_in && !b.text("location").is_empty() {
-        b.used.push("location");
+    if sign_in && !country.is_empty() && b.text("location") == country {
+        b.shown("location");
     }
     let quiet = |s: &str| matches!(s, "none" | "hidden" | "unknownFutureValue");
     let risk: Vec<&str> = [
@@ -841,14 +856,20 @@ fn cloudtrail(b: &mut Build) {
     };
     b.set(C::Category, category);
     b.from(C::ErrorCode, &["errorCode"]);
-    let answer = v.get("responseElements");
-    let login = answer
-        .and_then(|a| a.get(name))
-        .map_or("", Value::text)
+    // `{"ConsoleLogin":"Failure"}`, in one or the other.
+    let login = ["responseElements", "serviceEventDetails"]
+        .iter()
+        .filter_map(|n| v.get(n)?.get(name))
+        .map(Value::text)
+        .find(|t| !blank(t))
+        .unwrap_or("")
         .to_ascii_lowercase();
+    let failed = !b.e.get(C::ErrorCode).is_empty() || !blank(b.text("errorMessage"));
     let insight = b.text("eventCategory") == "Insight";
-    let outcome = if !b.e.get(C::ErrorCode).is_empty() || login == "failure" {
+    let outcome = if failed || login == "failure" {
         "failure"
+    } else if login == "success" {
+        "success"
     } else if insight || b.text("eventType") == "AwsServiceEvent" {
         // Nobody's call: nothing that could fail.
         ""

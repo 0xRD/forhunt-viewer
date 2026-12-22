@@ -438,22 +438,26 @@ cloud logs and one table for the others.
   - `SrcIp` is empty when AWS gives the name of a service instead; the name
     is in `Fields`.
 - **Microsoft 365 audit exports** (Purview, `Search-UnifiedAuditLog`) are CSV
-  files with the record in an `AuditData` column: that record is read, the
-  other columns only repeat it. Excel cuts cells at 32,767 characters: a record
-  cut that way keeps its time, user and operation, and a note says so.
+  files with the record in an `AuditData` column: that record is read, and
+  the other columns that say something else are in `Fields`, under
+  `(other columns)`. Excel cuts cells at 32,767 characters: a record cut that
+  way keeps its time, user and operation, and a note says so. A date like
+  `3/4/2021 5:06:07 PM` is read only if the other rows of the file tell which
+  number is the month.
 - **Any other JSON** gets one column per field, `a.b` for a field inside
   another, at most 250; rarer fields are in `Fields`. `TimeCreated` is taken
   from the field that looks most like the time of the record, named in the
-  status bar: check it is the one you want. The original field keeps its
-  column.
+  status bar: check it is the one you want. When a record does not have that
+  field, another one is used and `TimeNote` names it. The original field keeps
+  its column.
 - **Times** are in UTC when the record gives its time zone, or when the
   service documents its times as UTC (Microsoft 365). Otherwise the time is
   as written and `TimeNote` says `no time zone`. Dates like `07/10/2023` are
   not read as times: the month could be either number.
 - **Nothing is lost.** A damaged or unknown record is a row too, and a note
   on opening counts them. `Line` is where the record starts in the file. When
-  the records are a list with a common name (`data`, `events`...), the note
-  says that what stands beside the list is not shown.
+  the records are a list inside an object, the note names what stands beside
+  the list, which is not shown.
 - An evidence folder gives a tab for its cloud logs and one for its other
   JSON files that hold several records with a time; configuration files are
   left out.
@@ -490,7 +494,8 @@ fill the firewall columns, plus:
   shifted. Lines cut out of their file are read if they have IIS's default
   columns. The `+` IIS writes for spaces are spaces again in `UserAgent` only.
 - **Times**: IIS and W3C logs are in UTC, access logs give their zone. Error logs
-  and HAProxy do not (`TimeNote`). HAProxy and access logs give the time the
+  and HAProxy do not (`TimeNote`); for HAProxy, the zone is worked out when the
+  syslog header gives its own. HAProxy and access logs give the time the
   request arrived, Squid the time it ended.
 - Not read: custom formats that move the client, the time or the request from
   their usual place.
