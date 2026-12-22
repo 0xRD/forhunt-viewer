@@ -61,7 +61,7 @@ const FORMATS: [(&str, &str); 8] = [
     ),
     ("Outlook (.ost, .pst)", "messages, attachments and contacts"),
     (
-        "Firewall and VPN logs",
+        "Firewall, VPN, web and proxy logs",
         "one timeline with the same columns for every vendor below",
     ),
     ("Evidence folder", "all of the above found inside it"),
@@ -340,15 +340,15 @@ impl App {
     }
 
     /// Opens a CSV in a new tab (or switches to it if already open); event
-    /// logs and NTFS files are parsed by forhunt first, firewall and VPN
-    /// logs by `netlog`.
+    /// logs and NTFS files are parsed by forhunt first, firewall, VPN
+    /// and web logs by `netlog`.
     pub fn open(&mut self, path: &Path) {
         self.open_many(vec![path.to_path_buf()]);
     }
 
     /// Opens files picked or dropped together: CSVs each in a tab, all the
     /// forhunt evidence (EVTX, $MFT, $J, prefetch, hives, mailboxes, folders) as one timeline,
-    /// and all the firewall and VPN logs as another.
+    /// and all the firewall, VPN and web logs as another.
     pub fn open_many(&mut self, paths: Vec<PathBuf>) {
         let (evidence, csvs): (Vec<PathBuf>, Vec<PathBuf>) = paths
             .into_iter()
@@ -377,7 +377,7 @@ impl App {
         }
     }
 
-    /// Opens firewall and VPN logs together as one timeline.
+    /// Opens firewall, VPN, web and proxy logs together as one timeline.
     fn open_logs(&mut self, logs: Vec<PathBuf>) {
         if logs.is_empty() {
             return;
@@ -437,7 +437,7 @@ impl App {
     fn open_converted(&mut self, c: &Conversion, done: Converted, both: bool) {
         let logs = done.reader == Reader::Netlog;
         let label = if both && logs {
-            format!("{} (firewall / VPN)", c.label)
+            format!("{} (firewall / web)", c.label)
         } else {
             c.label.clone()
         };
@@ -497,7 +497,7 @@ impl App {
             ui.horizontal(|ui| {
                 let text = match c.reader {
                     Reader::Forhunt => format!("forhunt: parsing {}", c.label),
-                    Reader::Netlog => format!("Firewall / VPN log: reading {}", c.label),
+                    Reader::Netlog => format!("Firewall / web log: reading {}", c.label),
                 };
                 match c.fraction() {
                     Some(f) => {
@@ -542,7 +542,7 @@ impl App {
         }
     }
 
-    /// As firewall / VPN logs, or as plain tables.
+    /// As firewall, VPN, web and proxy logs, or as plain tables.
     pub fn open_as(&mut self, files: Vec<PathBuf>, logs: bool) {
         if logs {
             self.open_logs(files);
@@ -986,13 +986,13 @@ impl App {
             "Open evidence folder…",
             "",
             "every .evtx / $MFT / $J / .pf / registry hive / .ost / .pst inside, parsed by \
-             forhunt into one timeline; its firewall and VPN logs in another",
+             forhunt into one timeline; its firewall, VPN, web and proxy logs in another",
         ) {
             self.open_folder_dialog();
         }
         widgets::menu_button(ui, "Open as", |ui| {
             let tip = "for a log that opened as plain text; lines no parser knows are kept";
-            if widgets::entry(ui, true, "Firewall / VPN log (beta)…", "", tip) {
+            if widgets::entry(ui, true, "Firewall / VPN / web log (beta)…", "", tip) {
                 self.open_as_dialog(true);
             }
             let tip = "the lines as they are, without looking for a known log format";
@@ -2302,12 +2302,30 @@ impl App {
                             });
                         ui.add_space(6.0);
                         widgets::hint(ui, "Other vendors: CEF and LEEF messages are read too.");
+                        ui.add_space(8.0);
+                        widgets::section(ui, "Supported web servers and proxies (beta)");
+                        egui::Grid::new("web servers")
+                            .num_columns(2)
+                            .min_row_height(14.0)
+                            .spacing([16.0, 4.0])
+                            .show(ui, |ui| {
+                                for (name, logs) in fhv_netlog::SUPPORTED_WEB {
+                                    ui.label(*name);
+                                    ui.label(RichText::new(*logs).weak());
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(6.0);
+                        widgets::hint(
+                            ui,
+                            "Other programs: W3C logs with a #Fields line are read too.",
+                        );
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             widgets::hint(ui, "A log is read wrong, or not at all?");
                             ui.hyperlink_to(RichText::new("Open an issue").small(), ISSUES)
                                 .on_hover_text(
-                                    "Give the vendor, the version and an anonymised line: \
+                                    "Give the product, its version and an anonymised line: \
                                      no real address, name or user.",
                                 );
                         });

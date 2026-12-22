@@ -3,11 +3,16 @@
 use std::io::BufRead;
 
 fn main() {
+    let mut layout = fhv_netlog::Layout::default();
     for line in std::io::stdin().lock().split(b'\n') {
         let line = line.expect("stdin");
         let line = String::from_utf8_lossy(&line);
         let q = |s: &str| format!("{:?}", s);
-        match fhv_netlog::parse(&line) {
+        if line.starts_with('#') {
+            layout.directive(&line);
+            continue;
+        }
+        match fhv_netlog::parse_in(&layout, &line) {
             None => println!("null"),
             Some(r) => {
                 let mut o = vec![format!("\"Product\":{}", q(r.product_name()))];

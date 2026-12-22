@@ -1,4 +1,4 @@
-//! Opening firewall and VPN logs (D-124): `fhv-netlog` reads the lines, the
+//! Opening firewall, VPN, web server and proxy logs (D-124, D-131): `fhv-netlog` reads the lines, the
 //! events go to a CSV in the cache with the same columns for every vendor,
 //! and the CSV opens as a normal tab. Every line of the file is a row, also
 //! those no parser recognises.
@@ -6,16 +6,17 @@
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fhv_engine::dialect::{Encoding, transcode};
-use fhv_netlog::{Conn, F, Record};
+use fhv_netlog::{Conn, F, Layout, Record};
 use rayon::prelude::*;
 
 use crate::convert::{Converted, Reader};
 
 /// Part of the cache key: raise it when the parsers or the columns change.
-const VERSION: &str = "2";
+const VERSION: &str = "3";
 
 /// Bytes parsed at once; a line longer than `LINE_MAX` is cut.
 const BLOCK: usize = 8 << 20;
@@ -24,7 +25,7 @@ const LINE_MAX: usize = 64 << 20;
 /// How much of a file tells what it is.
 const HEAD: usize = 64 << 10;
 
-/// True if the file starts like a firewall or VPN log (also gzipped).
+/// True if the file starts like a log `fhv-netlog` reads (also gzipped).
 pub fn is_log(path: &Path) -> bool {
     let Ok(f) = std::fs::File::open(path) else {
         return false;
@@ -48,10 +49,16 @@ fn head(f: std::fs::File, path: &Path) -> Vec<u8> {
 fn first_time(path: &Path) -> Option<String> {
     let f = std::fs::File::open(path).ok()?;
     let latest = latest(&f);
+    let mut layout = Layout::default();
     decode_head(&head(f, path))
         .lines()
         .take(100)
-        .find_map(|l| fhv_netlog::parse(l)?.stamp)
+        .find_map(|l| {
+            if l.starts_with('#') {
+                layout.directive(l);
+            }
+            fhv_netlog::parse_in(&layout, l)?.stamp
+        })
         .map(|s| s.with_year(latest).text())
 }
 
@@ -369,6 +376,7 @@ fn write_csv(
         let mut long = 0;
         let mut r = text_of(BufReader::with_capacity(1 << 20, Counted(f, done)), p);
         let name = p.display().to_string();
+        let mut layout = Arc::default();
         let (mut buf, mut line, mut end) = (Vec::new(), 1, false);
         while !end {
             if cancel.load(Ordering::Relaxed) {
@@ -387,7 +395,7 @@ fn write_csv(
                 _ => continue,
             };
             let rest = buf.split_off(cut);
-            let (rows, s) = block(&buf, &name, line, latest, &mut open);
+            let (rows, s) = block(&buf, (&name, line, latest), &mut layout, &mut open);
             line += s.lines;
             if !end && !buf.ends_with(b"\n") {
                 // The rest of the line has the same number.
@@ -474,22 +482,41 @@ impl Connections {
 /// Parses whole lines and returns their rows, in order.
 fn block(
     buf: &[u8],
-    file: &str,
-    first: u64,
-    latest: i64,
+    (file, first, latest): (&str, u64, i64),
+    layout: &mut Arc<Layout>,
     open: &mut Connections,
 ) -> (Vec<Vec<u8>>, Stats) {
     let mut lines: Vec<&[u8]> = buf.split(|b| *b == b'\n').collect();
     if buf.ends_with(b"\n") || buf.is_empty() {
         lines.pop();
     }
+    // The columns the `#` lines of IIS announce, for the lines after them:
+    // read first, as the lines are then parsed in any order.
+    let mut layouts = vec![(0, layout.clone())];
+    for (i, l) in lines.iter().enumerate() {
+        if l.starts_with(b"#") || i == 0 && l.starts_with(b"\xEF\xBB\xBF#") {
+            let mut new = Layout::clone(layout);
+            new.directive(&decode(l));
+            if new != **layout {
+                *layout = Arc::new(new);
+                layouts.push((i, layout.clone()));
+            }
+        }
+    }
     // Decoded, and parsed. Blank lines and `#` headers are no events.
     let mut parsed: Vec<_> = lines
         .par_iter()
-        .map(|l| {
+        .enumerate()
+        .map(|(i, l)| {
             let text = decode(l.strip_suffix(b"\r").unwrap_or(l));
-            let skip = text.trim().is_empty() || text.starts_with('#');
-            let r = if skip { None } else { fhv_netlog::parse(&text) };
+            let skip =
+                text.trim().is_empty() || text.trim_start_matches('\u{feff}').starts_with('#');
+            let r = if skip {
+                None
+            } else {
+                let at = layouts.partition_point(|(from, _)| *from <= i);
+                fhv_netlog::parse_in(&layouts[at - 1].1, &text)
+            };
             (text, skip, r)
         })
         .collect();
@@ -699,6 +726,41 @@ mod tests {
             (again.warnings, again.summary),
             (done.warnings, done.summary)
         );
+    }
+
+    /// IIS writes its `#` lines again when it restarts, with other columns
+    /// if they were changed: also when a block ends in between.
+    #[test]
+    fn iis_columns_follow_the_header() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("u_ex260302.log");
+        let head = "#Software: Microsoft Internet Information Services 10.0\r\n#Version: 1.0\r\n#Date: 2026-03-02 00:00:00\r\n";
+        let a = "2026-03-02 10:15:30 192.0.2.20 GET /a 200\r\n";
+        let n = BLOCK / a.len() + 10;
+        let s = format!(
+            "\u{feff}{head}#Fields: date time c-ip cs-method cs-uri-stem sc-status\r\n{}{head}#Fields: date time cs-method cs-uri-stem c-ip sc-status\r\n2026-03-02 11:00:00 POST /b 192.0.2.21 500\r\n2026-03-02 11:00:01 POST /cut\r\n",
+            a.repeat(n)
+        );
+        std::fs::write(&log, s).unwrap();
+        assert!(is_log(&log));
+        let done = wait(&Conversion::netlog(vec![log], d.path()))
+            .unwrap()
+            .remove(0);
+        assert_eq!(done.events, n as u64 + 1);
+        // The time of the cut line, read without the header, has no zone.
+        assert_eq!(done.warnings.len(), 2, "{:?}", done.warnings);
+        assert!(done.warnings[0].starts_with(&format!("1 of {} lines", n + 2)));
+        let r = rows(&done.csv);
+        assert_eq!(r.len(), n + 2);
+        for r in &r[..n] {
+            assert_eq!((&*r["SrcIp"], &*r["Url"]), ("192.0.2.20", "/a"));
+        }
+        let b = &r[n];
+        assert_eq!((&*b["SrcIp"], &*b["Url"]), ("192.0.2.21", "/b"));
+        assert_eq!((&*b["Status"], &*b["Product"]), ("500", "Microsoft IIS"));
+        // Cut: kept as it is, no value in a wrong column.
+        assert_eq!((&*r[n + 1]["Product"], &*r[n + 1]["SrcIp"]), ("", ""));
+        assert_eq!(r[n + 1]["Raw"], "2026-03-02 11:00:01 POST /cut");
     }
 
     #[test]

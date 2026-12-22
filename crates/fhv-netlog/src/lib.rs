@@ -1,4 +1,4 @@
-//! Firewall and VPN logs: one line of a vendor's log in, one record with
+//! Firewall, VPN, web server and proxy logs: one line of a log in, one record with
 //! common field names out.
 //!
 //! - [`sniff`] tells whether the start of a file is such a log.
@@ -18,11 +18,13 @@ mod paloalto;
 mod syslogs;
 pub mod text;
 pub mod time;
+mod web;
 
 use std::borrow::Cow;
 
 use text::{Header, Pairs};
 use time::Stamp;
+pub use web::Layout;
 
 macro_rules! fields {
     ($($(#[$m:meta])* $v:ident => $n:literal,)*) => {
@@ -56,7 +58,15 @@ fields! {
     Rule => "Rule",
     Message => "Message",
     Threat => "Threat",
+    /// Of an HTTP request, like the next five.
+    Method => "Method",
+    /// The status code of the answer.
+    Status => "Status",
+    /// The site asked for.
+    Host => "Host",
     Url => "Url",
+    UserAgent => "UserAgent",
+    Referer => "Referer",
     /// Sent by `SrcIp`.
     BytesSent => "BytesSent",
     /// Received by `SrcIp`.
@@ -102,7 +112,14 @@ pub enum Product {
     StrongSwan,
     Netfilter,
     WindowsFirewall,
-    /// CEF or LEEF of another vendor.
+    Iis,
+    /// An access log in the format Apache and Nginx share.
+    WebAccess,
+    Apache,
+    Nginx,
+    HaProxy,
+    Squid,
+    /// CEF or LEEF of another vendor, or a W3C log of another program.
     Other,
 }
 
@@ -215,6 +232,21 @@ pub const SUPPORTED: &[Supported] = &[
     },
 ];
 
+/// Web servers and proxies: the program, its logs and their formats.
+pub const SUPPORTED_WEB: &[(&str, &str)] = &[
+    (
+        "Microsoft IIS",
+        "W3C logs with any choice of fields, HTTPERR, FTP",
+    ),
+    (
+        "Apache",
+        "access logs (common, combined, vhost), error log, ModSecurity",
+    ),
+    ("Nginx", "access logs (combined, main), error log"),
+    ("HAProxy", "HTTP, HTTPS, TCP and CLF formats, events"),
+    ("Squid", "access.log (native, common, combined), cache.log"),
+];
+
 impl Product {
     /// Vendor and product, as shown in the `Product` column.
     pub fn name(self) -> &'static str {
@@ -240,6 +272,12 @@ impl Product {
             Product::StrongSwan => "strongSwan",
             Product::Netfilter => "Linux netfilter",
             Product::WindowsFirewall => "Windows Firewall",
+            Product::Iis => "Microsoft IIS",
+            Product::WebAccess => "Apache / Nginx",
+            Product::Apache => "Apache",
+            Product::Nginx => "Nginx",
+            Product::HaProxy => "HAProxy",
+            Product::Squid => "Squid",
             Product::Other => "CEF / LEEF",
         }
     }
@@ -259,7 +297,7 @@ pub enum Conn {
 pub struct Record {
     pub product: Product,
     /// For [`Product::Other`]: the vendor and product of the CEF / LEEF
-    /// header.
+    /// header, or the software a W3C log names.
     pub other: String,
     pub stamp: Option<Stamp>,
     pub conn: Option<Conn>,
@@ -561,6 +599,14 @@ fn has_word(text: &str, words: &[&str]) -> bool {
 
 /// Which product wrote this line; `None` for anything else.
 pub fn detect(line: &str) -> Option<Product> {
+    match web::parse(line) {
+        Some(r) => Some(r.product),
+        None => detect_network(line),
+    }
+}
+
+/// Firewalls and VPNs.
+fn detect_network(line: &str) -> Option<Product> {
     let has = |s: &str| line.contains(s);
     if has("|") && (text::cef(line).is_some() || text::leef(line).is_some()) {
         return Some(syslogs::cef_product(line));
@@ -598,7 +644,12 @@ pub fn detect(line: &str) -> Option<Product> {
 /// that is no event (the `#Fields:` lines of Windows Firewall).
 pub fn parse(line: &str) -> Option<Record> {
     let line = line.trim_start_matches('\u{feff}').trim();
-    let p = detect(line)?;
+    // First: these are read from the start of the line, and a URL may hold
+    // anything.
+    if let Some(r) = web::parse(line) {
+        return Some(r.finish());
+    }
+    let p = detect_network(line)?;
     let h = text::header(line);
     let r = if line.contains('|') {
         syslogs::cef(p, line, &h)
@@ -625,35 +676,63 @@ pub fn parse(line: &str) -> Option<Record> {
         Product::StrongSwan => open::strongswan(&h),
         Product::Netfilter => open::netfilter(line, &h),
         Product::WindowsFirewall => open::windows(line, &h),
-        Product::Forcepoint | Product::Other => None,
+        Product::Forcepoint
+        | Product::Other
+        | Product::Iis
+        | Product::WebAccess
+        | Product::Apache
+        | Product::Nginx
+        | Product::HaProxy
+        | Product::Squid => None,
     })?;
     Some(r.finish())
 }
 
-/// True if a file starting with `head` is a firewall or VPN log: at least
+/// [`parse`] for a line of a file whose `#` lines were given to `layout`.
+pub fn parse_in(layout: &Layout, line: &str) -> Option<Record> {
+    match layout.parse(line) {
+        Some(r) => Some(r.finish()),
+        None => parse(line),
+    }
+}
+
+/// True if a file starting with `head` is a log this crate reads: at least
 /// half of its first lines are recognised. A CSV with a header row whose
 /// cells hold such messages is not one: it already has its columns.
 pub fn sniff(head: &str) -> bool {
-    let mut lines: Vec<&str> = head
-        .split('\n')
-        .map(|l| l.trim_start_matches('\u{feff}').trim())
-        // Windows Firewall starts with a few `#Name: value` lines.
-        .filter(|l| !l.is_empty() && (!l.starts_with('#') || l.starts_with("#Software:")))
+    let mut layout = Layout::default();
+    // Each line, and whether it is recognised.
+    let mut lines: Vec<(&str, bool)> = Vec::new();
+    for l in head.split('\n') {
+        let l = l.trim_start_matches('\u{feff}').trim();
         // `sep=;`: a CSV written for Excel.
-        .filter(|l| !is_separator_line(l))
-        .take(101)
-        .collect();
+        if l.is_empty() || is_separator_line(l) {
+            continue;
+        }
+        // IIS and the Windows firewall start with a few `#Name: value`
+        // lines.
+        if l.starts_with('#') {
+            layout.directive(l);
+            if !l.starts_with("#Software:") || detect(l).is_none() {
+                continue;
+            }
+        }
+        lines.push((l, layout.parse(l).is_some() || detect(l).is_some()));
+        if lines.len() == 101 {
+            break;
+        }
+    }
     // The last line may be cut by the end of `head`.
     if lines.len() > 1 {
         lines.pop();
     }
-    let Some(first) = lines.first() else {
+    let Some((first, seen)) = lines.first() else {
         return false;
     };
-    if first.starts_with('{') || detect(first).is_none() && is_table_header(first) {
+    if first.starts_with('{') || !seen && is_table_header(first) {
         return false;
     }
-    let known = lines.iter().filter(|l| detect(l).is_some()).count();
+    let known = lines.iter().filter(|(_, k)| *k).count();
     known > 0 && known * 2 >= lines.len()
 }
 
