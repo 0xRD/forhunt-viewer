@@ -126,7 +126,7 @@ fn host_scope(host: &str) -> Option<&'static str> {
     match host.rsplit_once('.') {
         None => Some("single name, not a public host"),
         Some((_, t)) if tld::internal(t) => Some("internal name"),
-        Some((_, t)) if !tld::known(t) => Some("not a known public suffix"),
+        Some((_, t)) if !tld::delegated(t) => Some("not a known public suffix"),
         Some(_) => None,
     }
 }
@@ -324,7 +324,7 @@ impl Extractor {
         let mut json = std::mem::take(&mut self.json);
         let mut fanged = std::mem::take(&mut self.fanged);
         let mut t = text;
-        if matches!(text.as_bytes()[0], b'{' | b'[') && memchr(b'\\', text.as_bytes()).is_some() {
+        if memchr(b'\\', text.as_bytes()).is_some() && is_json(text) {
             json.clear();
             unescape(text, &mut json);
             t = &json;
@@ -612,8 +612,10 @@ impl Extractor {
                     _ => continue,
                 };
                 let h = context(&b[..l], column);
-                // `host/1.2.3.4:443` is how Java writes an address.
-                let port = b.get(r) == Some(&b':') && b.get(r + 1).is_some_and(u8::is_ascii_digit);
+                // `host/1.2.3.4:443` is how Java writes an address,
+                // `outside/1.2.3.4(443)` how a Cisco ASA does.
+                let port = matches!(b.get(r), Some(b':' | b'('))
+                    && b.get(r + 1).is_some_and(u8::is_ascii_digit);
                 if h == Hint::Version || component(b, l) && !(port && b[l - 1] == b'/') {
                     continue;
                 }
@@ -646,13 +648,15 @@ impl Extractor {
         let Some((_, suffix)) = s.rsplit_once('.') else {
             return false;
         };
-        // `System.Net`, `Microsoft.PowerShell.Security`: namespaces.
-        let caps = suffix.bytes().filter(u8::is_ascii_uppercase).count();
-        if caps != 0 && caps != suffix.len() || !name_ok(s) {
-            return false;
-        }
         let before = l.checked_sub(1).map(|i| b[i]);
         let mail = before == Some(b'@');
+        // A host by its place: a host column, an address, a defanged name.
+        let sure = mail || defanged || column == Hint::Host;
+        // `System.Net`, `Microsoft.PowerShell.Security`: namespaces.
+        let caps = suffix.bytes().filter(u8::is_ascii_uppercase).count();
+        if !sure && caps != 0 && caps != suffix.len() || !name_ok(s) {
+            return false;
+        }
         // `$item.name`, `obj.id(...)`, the local part of an address.
         if matches!(before, Some(b'$' | b'%')) || matches!(b.get(r), Some(b'(' | b'@')) {
             return false;
@@ -677,9 +681,9 @@ impl Extractor {
         if h == Hint::Host {
             // `dc01.contoso.priv`, a new public suffix: listed, and marked
             // as not known to be public. Files keep their extension.
-            return tld::known(suffix)
+            return tld::delegated(suffix)
                 || tld::internal(suffix)
-                || labels > 2 && !EXTENSIONS.contains(&suffix) && suffix.len() <= 24;
+                || (sure || labels > 2) && !EXTENSIONS.contains(&suffix) && suffix.len() <= 24;
         }
         if tld::internal(suffix) {
             return labels > 2 || !matches!(suffix, "test" | "example" | "invalid" | "home");
@@ -831,6 +835,8 @@ fn component(b: &[u8], l: usize) -> bool {
     let prev = b[..l - run].last();
     let open = prev.is_none_or(|p| p.is_ascii_whitespace() || b"\"'=(<>[,;|".contains(p));
     match c {
+        // `\??\UNC\host\share`, `\\?\UNC\host\share`
+        b'\\' if run == 1 && l >= 5 && b[l - 5..l - 1].eq_ignore_ascii_case(b"\\UNC") => false,
         b'\\' => run < 2 || !open,
         _ => !(open || run == 2 && prev == Some(&b':')),
     }
@@ -927,6 +933,17 @@ fn hashes(t: &str, low: &mut String, emit: Emit<'_>) {
         low.push_str(&t[l..r]);
         low.make_ascii_lowercase();
         emit(kind, low);
+    }
+}
+
+/// Is the cell JSON, whole or cut short? `[INFO] AzureAD\bob` is not: its
+/// backslashes are plain ones.
+fn is_json(t: &str) -> bool {
+    let mut chars = t.chars().filter(|c| !c.is_ascii_whitespace());
+    match (chars.next(), chars.next()) {
+        (Some('{'), Some('"')) | (Some('['), Some('{' | '[' | '"')) => true,
+        (Some('['), _) => serde_json::from_str::<serde::de::IgnoredAny>(t).is_ok(),
+        _ => false,
     }
 }
 

@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use crate::convert::{Converted, Reader};
 
 /// Part of the cache key: raise it when the parsers or the columns change.
-const VERSION: &str = "3";
+const VERSION: &str = "4";
 
 /// Bytes parsed at once; a line longer than `LINE_MAX` is cut.
 const BLOCK: usize = 8 << 20;
@@ -31,7 +31,44 @@ pub fn is_log(path: &Path) -> bool {
         return false;
     };
     let head = head(f, path);
-    !head.contains(&0) && fhv_netlog::sniff(&decode_head(&head))
+    match without_nuls(&head) {
+        Some(text) => fhv_netlog::sniff(&decode_head(&text)),
+        None => false,
+    }
+}
+
+/// The start of a file without its NULs: a power cut leaves a run of them
+/// in a log, IIS keeps some ready at its end. `None` if there are more, as
+/// in a binary file.
+fn without_nuls(head: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    if !head.contains(&0) {
+        return Some(head.into());
+    }
+    let runs = head
+        .iter()
+        .enumerate()
+        .filter(|&(i, b)| *b == 0 && (i == 0 || head[i - 1] != 0))
+        .count();
+    (runs <= 2 + head.len() / 4096).then(|| head.iter().copied().filter(|b| *b != 0).collect())
+}
+
+/// A line of the header of a W3C log: about the lines, not one of them.
+fn is_directive(line: &str) -> bool {
+    const NAMES: [&str; 9] = [
+        "Software",
+        "Version",
+        "Date",
+        "Start-Date",
+        "End-Date",
+        "Fields",
+        "Remark",
+        "Time Format",
+        "Log-type",
+    ];
+    line.trim_start_matches('\u{feff}')
+        .strip_prefix('#')
+        .and_then(|l| l.split_once(':'))
+        .is_some_and(|(name, _)| NAMES.contains(&name))
 }
 
 /// The first bytes of a file, unzipped and as UTF-8 if they were UTF-16.
@@ -215,6 +252,8 @@ struct Stats {
     no_zone: u64,
     no_year: u64,
     no_time: u64,
+    /// Lines with NUL bytes.
+    nul: u64,
     products: HashMap<String, u64>,
 }
 
@@ -226,6 +265,7 @@ impl Stats {
         self.no_zone += o.no_zone;
         self.no_year += o.no_year;
         self.no_time += o.no_time;
+        self.nul += o.nul;
         for (p, n) in o.products {
             *self.products.entry(p).or_default() += n;
         }
@@ -269,6 +309,13 @@ impl Stats {
                 self.no_year
             ));
         }
+        if self.nul > 0 {
+            out.push(format!(
+                "{} of {all} lines held NUL bytes (as after a power cut): they are left out of \
+                 the rows, also in Raw",
+                self.nul
+            ));
+        }
         if self.no_time > 0 {
             out.push(format!("{} of {all} lines have no time", self.no_time));
         }
@@ -296,6 +343,8 @@ pub fn run(
         h.update(&[0]);
         h.update(&m.len().to_le_bytes());
         h.update(&mtime(&m).as_nanos().to_le_bytes());
+        // Both can be those of an older version put back.
+        h.update(&content(p)?);
     }
     let key = h.finalize().to_hex();
     let out_dir = dir.join(&key.as_str()[..16]);
@@ -349,6 +398,13 @@ pub fn run(
         warnings,
         cached: false,
     })
+}
+
+/// What a sample of the content adds to the cache key.
+pub(crate) fn content(p: &Path) -> Result<Vec<u8>, String> {
+    fhv_engine::table::file_key(p)
+        .map(String::into_bytes)
+        .map_err(|e| format!("{}: {e}", p.display()))
 }
 
 /// Since the epoch; zero when the system does not know.
@@ -512,24 +568,27 @@ fn block(
             }
         }
     }
-    // Decoded, and parsed. Blank lines and `#` headers are no events.
+    // Decoded, and parsed. Blank lines and `#Fields:` headers are no events.
     let mut parsed: Vec<_> = lines
         .par_iter()
         .enumerate()
         .map(|(i, l)| {
-            let text = decode(l.strip_suffix(b"\r").unwrap_or(l));
-            let skip =
-                text.trim().is_empty() || text.trim_start_matches('\u{feff}').starts_with('#');
+            let mut text = decode(l.strip_suffix(b"\r").unwrap_or(l));
+            let nul = l.contains(&0);
+            if nul {
+                text = text.replace('\0', "").into();
+            }
+            let skip = text.trim().is_empty() || is_directive(&text);
             let r = if skip {
                 None
             } else {
                 let at = layouts.partition_point(|(from, _)| *from <= i);
                 fhv_netlog::parse_in(&layouts[at - 1].1, &text)
             };
-            (text, skip, r)
+            (text, skip, nul, r)
         })
         .collect();
-    for (_, _, r) in &mut parsed {
+    for (.., r) in &mut parsed {
         if let Some(r) = r {
             open.direct(r);
         }
@@ -540,9 +599,10 @@ fn block(
         .enumerate()
         .map(|(c, part)| {
             let (mut out, mut stats) = (Vec::with_capacity(part.len() * 700), Stats::default());
-            for (i, (text, skip, r)) in part.iter().enumerate() {
+            for (i, (text, skip, nul, r)) in part.iter().enumerate() {
                 if !skip {
                     let line = first + (c * 4096 + i) as u64;
+                    stats.nul += u64::from(*nul);
                     row(&mut out, text, r.as_ref(), (file, line, latest), &mut stats);
                 }
             }
@@ -960,13 +1020,15 @@ mod tests {
     #[test]
     fn other_files_are_not_logs() {
         let d = tempfile::tempdir().unwrap();
+        let binary = b"%ASA-4-106023: Deny\n\0\x01".repeat(4);
         for (n, b) in [
             (
                 "a.csv",
                 &b"Time,Message\n2026-03-02,%ASA-4-106023: Deny tcp\n"[..],
             ),
             ("b.txt", b"hello\nworld\n"),
-            ("c.bin", b"\0\0%ASA-4-106023: Deny\n"),
+            // Text here and there in a binary file.
+            ("c.bin", &binary),
             ("d.gz", b"not gzip"),
             ("e", b""),
         ] {

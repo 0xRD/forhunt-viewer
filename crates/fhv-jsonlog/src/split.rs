@@ -82,10 +82,8 @@ fn object(head: &[u8], at: usize, whole: bool) -> Option<(Shape, bool)> {
     };
     let records = named(RECORDS);
     let Some(end) = o.end else {
-        // Longer than the head.
-        if whole {
-            return None;
-        }
+        // Longer than the head, or a file cut before its end: the records
+        // before the cut are good.
         let sure = records.is_some() && o.members == 1;
         let shape = match records.or_else(|| named(LISTS)) {
             Some(p) => Shape::List(p),

@@ -103,7 +103,7 @@ version.
   Confluence or a ticket; plain-text targets get tab-separated text. One
   cell is copied as its bare value. Edit menu or right-click: *Copy with
   headers*, *Copy values*, *Copy as ▸* (a format once, with or
-  without headers), and in the cell menu *Tag selected rows*, *Export
+  without headers), and in the cell menu *Tag / untag selected rows*, *Export
   selection…*. Values are the file's own (UTC, as written). Up to 1 M
   cells; beyond, use *Export selection…*.
 - **Detail pane.** Every field of the selected row, including the extra
@@ -298,15 +298,23 @@ version.
     work needs a paid plan ([AbuseIPDB](https://www.abuseipdb.com/legal),
     [VirusTotal](https://docs.virustotal.com/reference/public-vs-premium-api)).
   - *Not found* does not mean clean.
-- **Tags and notes** on rows (Ctrl+T, *Note…*); *Tagged* in the toolbar shows only them. They
+- **Tags and notes** on rows (Ctrl+T, again to untag; rows with a note keep it when several are untagged; *Note…*); *Tagged* in the toolbar shows only them. They
   are kept by saving a session: closing a tab, reopening it with other
   options or quitting asks first when some are not saved.
 - **Bad rows** (wrong field count, broken quotes) are counted and can be
   shown. A malformed file never crashes the viewer.
 - **Export** of the current view, the tagged rows or the selection to CSV
   or JSONL (visible columns, display order; grouped: in group order).
+  Fields beyond the header are left out: the status bar says how many rows
+  have some, and the detail pane shows them.
 - **Sessions.** Save and restore filters (query included), columns, sort,
-  grouping, tags, coloring rules and duplicate highlights as JSON.
+  grouping, tags, coloring rules and duplicate highlights as JSON. A session
+  of evidence or of a log knows which files it was made from: they must still be
+  at the same place if the cache was emptied. When tagged rows no longer hold
+  what they did, loading the session says so.
+- **Files that change.** If the file is changed on disk while it is open, a bar
+  under the toolbar says so, with *Reopen*. Rows added later are not shown until
+  then; if it was written over, copy and export wait for it too.
 
 - **Files.**
   - Tabs, drag and drop, recent files.
@@ -330,8 +338,8 @@ version.
     kept in sessions and per file. Epoch numbers show as times.
     A range filter shows on its chip how many cells it could
     not read as dates or numbers, so rows are never left out silently.
-- **Display time zone.** Times are converted for display only; the data
-  stays as in the file. In date filters (`>`, `<`, between), a time typed
+- **Display time zone.** Times are converted for display only, also to UTC
+  when they are written with another offset; the data stays as in the file. In date filters (`>`, `<`, between), a time typed
   without an offset means the display zone, like the times shown (a day
   is 23 or 25 hours across a DST change); `Z` or `+02:00` is taken as
   written. Text matching on time columns (filter row, contains, global
@@ -505,15 +513,16 @@ fill the firewall columns, plus:
 - Line endings: LF and CRLF. Files with old Mac line endings (CR only) are
   read as one long row.
 - Up to 4 294 967 295 rows per file.
-- IOCs: names under rare domain endings can be missed, and so can Unicode
-  domains. The list and the results of the checks are not saved.
+- IOCs: names under rare domain endings can be missed outside of columns that
+  hold hosts, and so can Unicode domains. The list and the results of the checks are not saved.
 
 ### Forensically sound
 
 - Inputs are opened read-only and never modified.
 - Exports and sessions cannot land on an open file or on evidence: writing to
   the evidence a tab was parsed from, or anywhere inside an opened evidence
-  folder, is refused (also through links and hard links).
+  folder, is refused (also through links and hard links, and after loading a
+  session).
 - Index caches, UTF-16 conversions, settings and sessions go to the OS
   cache/config directories or a location you choose, never next to the
   evidence:

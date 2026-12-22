@@ -78,6 +78,18 @@ impl Source {
         Ok(&buf[..])
     }
 
+    /// A map of the file as it was opened, whatever is at its path now.
+    pub fn map(&self) -> io::Result<Mmap> {
+        if self.file.metadata()?.len() < self.len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the file is shorter than when it was opened",
+            ));
+        }
+        // SAFETY: read-only, see `open`.
+        unsafe { Mmap::map(&self.file) }
+    }
+
     /// The whole mapping, when mapped.
     pub fn mapped(&self) -> Option<&[u8]> {
         self.map.as_deref()
@@ -85,13 +97,13 @@ impl Source {
 }
 
 #[cfg(unix)]
-fn read_exact_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
+pub(crate) fn read_exact_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
     f.read_exact_at(buf, off)
 }
 
 #[cfg(windows)]
-fn read_exact_at(f: &File, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
+pub(crate) fn read_exact_at(f: &File, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
         match f.seek_read(buf, off) {

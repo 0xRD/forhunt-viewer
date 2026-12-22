@@ -25,7 +25,9 @@
 //! time bound (`<=`, the end of `between`) covers the whole period written:
 //! `between 2024-03-01 and 2024-03-01` is that day (D-034).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use regex::bytes::{Regex, RegexBuilder};
@@ -317,8 +319,16 @@ impl Compiled {
         })
     }
 
-    /// Evaluates the predicate on one decoded cell.
+    /// Evaluates the predicate on one decoded cell. Bytes that are not
+    /// UTF-8 are compared as they are shown (U+FFFD).
     pub fn matches(&self, cell: &[u8]) -> bool {
+        match String::from_utf8_lossy(cell) {
+            Cow::Borrowed(_) => self.matches_text(cell),
+            Cow::Owned(s) => self.matches_text(s.as_bytes()),
+        }
+    }
+
+    fn matches_text(&self, cell: &[u8]) -> bool {
         let re = |c: &[u8]| self.regex.as_ref().is_some_and(|r| r.is_match(c));
         let ci = self.ci;
         match &self.op {
@@ -507,10 +517,16 @@ impl Compiled {
         )
     }
 
+    fn positive(&self) -> Option<Op> {
+        self.op.positive()
+    }
+}
+
+impl Op {
     /// The positive form of a negated operator (`not contains x` = all rows
     /// minus `contains x`).
-    fn positive(&self) -> Option<Op> {
-        Some(match &self.op {
+    pub fn positive(&self) -> Option<Op> {
+        Some(match self {
             Op::NotEquals(v) => Op::Equals(v.clone()),
             Op::NotContains(v) => Op::Contains(v.clone()),
             Op::NotIn(v) => Op::In(v.clone()),
@@ -564,9 +580,12 @@ fn fold_char(c: char) -> char {
 /// hide an overlapping match in the next row.
 fn literal_prefilter(lits: &[Vec<u8>], ci: bool) -> Option<Regex> {
     if lits.is_empty()
-        || lits
-            .iter()
-            .any(|l| l.is_empty() || l.iter().any(|b| matches!(b, b'"' | b'\n' | b'\r')))
+        || lits.iter().any(|l| {
+            l.is_empty()
+                    || l.iter().any(|b| matches!(b, b'"' | b'\n' | b'\r'))
+                    // Shown for bytes that are not UTF-8: not in the file.
+                    || memchr::memmem::find(l, "\u{FFFD}".as_bytes()).is_some()
+        })
     {
         return None;
     }
@@ -598,7 +617,12 @@ fn regex_prefilter(pattern: &str, ci: bool) -> Option<Regex> {
     let lits: Vec<Vec<u8>> = seq
         .literals()?
         .iter()
-        .map(|l| l.as_bytes().to_vec())
+        .map(|l| {
+            // A long literal is cut, maybe inside a character.
+            let b = l.as_bytes();
+            let whole = std::str::from_utf8(b).map_or_else(|e| e.valid_up_to(), str::len);
+            b[..whole].to_vec()
+        })
         .collect();
     // Case variants are already in the set: match them exactly.
     literal_prefilter(&lits, false)
@@ -613,6 +637,8 @@ pub struct Engine {
     /// Column kinds set by the analyst (e.g. day/month order of a date
     /// column), overriding the profiled kind.
     kinds: Mutex<HashMap<usize, Kind>>,
+    /// Number of calls to [`Engine::set_kind`].
+    kinds_set: AtomicU64,
     /// Blank and unparsable cell counts per (column, kind).
     unparsable: Mutex<HashMap<(usize, String), (u64, u64)>>,
 }
@@ -623,6 +649,7 @@ impl Engine {
             table,
             cache: Mutex::new(HashMap::new()),
             kinds: Mutex::new(HashMap::new()),
+            kinds_set: AtomicU64::new(0),
             unparsable: Mutex::new(HashMap::new()),
         }
     }
@@ -634,6 +661,7 @@ impl Engine {
     /// Overrides the kind of column `c` (None: back to the profiled kind).
     /// Cached results are dropped.
     pub fn set_kind(&self, c: usize, kind: Option<Kind>) {
+        self.kinds_set.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut k) = self.kinds.lock() {
             match kind {
                 Some(x) => k.insert(c, x),
@@ -834,11 +862,14 @@ impl Engine {
         if let Some(b) = self.cache.lock().map_err(|_| Error::Poisoned)?.get(&key) {
             return Ok(b.clone());
         }
+        let before = self.kinds_set.load(Ordering::SeqCst);
         let b = Arc::new(self.compute(p)?);
-        self.cache
-            .lock()
-            .map_err(|_| Error::Poisoned)?
-            .insert(key, b.clone());
+        let mut cache = self.cache.lock().map_err(|_| Error::Poisoned)?;
+        // A column read another way meanwhile: this answer may mix both.
+        if self.kinds_set.load(Ordering::SeqCst) == before {
+            cache.insert(key, b.clone());
+        }
+        drop(cache);
         Ok(b)
     }
 

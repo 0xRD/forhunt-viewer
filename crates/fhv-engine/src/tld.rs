@@ -52,6 +52,53 @@ uno university vacations vegas ventures vet viajes video villas vin vip vision v
 voting voto voyage wales wang watch webcam website wedding wiki win wine work works world wtf \
 xin xyz yachts yoga yokohama zip zone";
 
+/// The other names IANA delegates (from the ICANN part of the Public Suffix
+/// List of 2025-04-07). Many are common words or brands: they do not
+/// make a domain of a name in free text, but a host a log names under one
+/// of them is a public one.
+const OTHERS: &str = "aaa aarp abb abbott abbvie abc able abogado abudhabi accenture aco actor ads adult aeg aetna \
+afl africa agakhan aig airbus airforce airtel akdn alibaba alipay allfinanz allstate ally \
+alsace alstom amazon americanexpress americanfamily amex amfam amica analytics android \
+anquan anz aol apartments apple aquarelle arab aramco archi arte asda athleta audi audible \
+auspost author auto autos aws axa azure baidu banamex barclaycard barclays barefoot baseball \
+basketball bauhaus bbc bbt bbva bcg bcn beats bentley bestbuy bharti bible bing blackfriday \
+blockbuster bloomberg bms bmw bnpparibas boehringer bofa bom book booking bosch bostik bot \
+box bradesco bridgestone broadway brother buy bzh cal call calvinklein canon capetown \
+capitalone caravan case catholic cba cbn cbre cern cfa chanel channel chase chintai chrome \
+cipriani circle cisco citadel citi citic clinique clubmed commbank compare comsec corsica \
+coupon cpa creditunion crown crs cruise cuisinella cymru data datsun dclk dds deal dealer \
+dell deloitte delta desi dhl discover dish diy dnp docs dot drive dtv dubai dunlop dupont \
+durban dvag dvr eat edeka emerck epson ericsson erni eurovision eus extraspace fage \
+fairwinds farmers fast fedex feedback ferrari ferrero fidelity fido film final fire \
+firestone firmdale flickr flir fly food ford forum fox free fresenius frogans frontier ftr \
+fujitsu gal gallo gallup gap gbiz gea gent genting george ggee giving gle globo gmail gmo \
+gmx godaddy goldpoint goo goodyear gop got grainger grocery gucci guge hangout hbo hdfc \
+hdfcbank helsinki here hermes hisamitsu hitachi hiv hkt homedepot homegoods homesense honda \
+hot hotels hotmail hsbc hughes hyatt hyundai ibm icbc ice ieee ifm ikano imamat imdb \
+infiniti intuit ipiranga ismaili ist itau itv jaguar java jcb jeep jio jll jmp jnj joburg \
+jot joy jpmorgan jprs juniper kddi kerryhotels kerryproperties kfh kia kids kindle komatsu \
+kosher kpmg kpn krd kred kuokgroup kyoto lacaixa lamborghini lamer lancaster landrover \
+lanxess lasalle latino latrobe law lds leclerc lefrak lego lexus lidl lifeinsurance \
+lifestyle like lilly lincoln living llp locker locus lotte lpl lplfinancial lundbeck madrid \
+maif man mango map marriott marshalls mattel mckinsey med meet merck merckmsd microsoft mini \
+mint mit mitsubishi mlb mls mma mobile moi monash money mormon moto msd mtn mtr music nab \
+navy nba nec netbank netflix neustar next nextdirect nfl nhk nico nike nikon nissan nissay \
+nokia norton now nowruz nowtv nra ntt obi office olayan olayangroup ollo omega open oracle \
+orange origins otsuka ott ovh panasonic pars pay pccw pfizer philips phone physio pictet pid \
+pin ping pioneer play playstation pnc pohl politie pramerica praxi prime progressive pru \
+prudential pwc qpon radio read realestate realtor redstone redumbrella reit reliance ren \
+rexroth richardli ricoh ril rio rogers room ruhr rwe ryukyu safe safety sakura samsclub \
+samsung sandvik sandvikcoromant sanofi sap sas save saxo sbi scb schaeffler schmidt \
+scholarships schwarz search seat secure seek sener seven sew sfr shangrila sharp shell shia \
+shouji silk sina sky skype sling smart smile sncf softbank sohu song sony spa stada staples \
+star statebank statefarm stc stcgroup stockholm suzuki swatch tab talk taobao target \
+tatamotors tatar tci tdk temasek teva thd tiaa tjmaxx tjx tkmaxx tmall toray toshiba total \
+toyota travelers travelersinsurance trust trv tui tunes tushu tvs ubank ubs unicom uol ups \
+vana vanguard verisign versicherung vig viking virgin visa viva vivo vlaanderen volvo \
+walmart walter wanggou watches weather weatherchannel weber wed weibo weir whoswho wien \
+williamhill windows winners wme wolterskluwer woodside wow wtc xbox xerox xihuan yahoo \
+yamaxun yandex yodobashi you youtube yun zappos zara zero zuerich";
+
 /// Suffixes of private networks and names reserved by RFC 2606 / 6761 /
 /// 8375: never public, never sent to anyone.
 const INTERNAL: &str = "local lan internal intranet intra corp home localdomain private localhost \
@@ -85,6 +132,7 @@ macro_rules! table {
 }
 
 table!(listed, CC, GENERIC);
+table!(others, OTHERS);
 table!(internal, INTERNAL);
 table!(file_like, FILE_LIKE);
 table!(soft, SOFT);
@@ -92,4 +140,9 @@ table!(soft, SOFT);
 /// A public top-level domain (lower case).
 pub fn known(tld: &str) -> bool {
     listed(tld) || (tld.len() > 5 && tld.starts_with("xn--"))
+}
+
+/// Any delegated top-level domain (lower case): the name can be public.
+pub(crate) fn delegated(tld: &str) -> bool {
+    known(tld) || others(tld)
 }

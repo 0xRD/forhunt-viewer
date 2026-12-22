@@ -7,7 +7,7 @@
 
 use eframe::egui::{self, Key, RichText, Ui};
 use fhv_engine::columns::Kind;
-use fhv_engine::filter::{Expr, Op, Pred, Target};
+use fhv_engine::filter::{Compiled, Expr, Op, Pred, Target};
 use fhv_engine::query::{self, ParseError};
 
 use crate::settings::Settings;
@@ -79,6 +79,34 @@ pub fn to_utc(t: &Tab, e: Expr) -> Expr {
                 && let Kind::Time(o) = t.kind(c)
             {
                 p.op = t.tz_display().op_to_utc(&p.op, o);
+            }
+            // `* >= time`: each column that has times or numbers.
+            if p.target == Target::Any {
+                let columns = 0..t.table.columns.len();
+                let each: Vec<Pred> = columns
+                    .filter(|&c| t.kind(c) != Kind::Text)
+                    .filter(|&c| Compiled::new(&p.op, p.case_sensitive, t.kind(c)).is_ok())
+                    .map(|c| Pred {
+                        target: Target::Column(c),
+                        op: match t.kind(c) {
+                            Kind::Time(o) => t.tz_display().op_to_utc(&p.op, o),
+                            _ => p.op.clone(),
+                        },
+                        case_sensitive: p.case_sensitive,
+                    })
+                    .collect();
+                if each.iter().any(|x| x.op != p.op) {
+                    // `not >=` on any column: no column has it.
+                    let one = |mut x: Pred, neg: bool| {
+                        if let (true, Op::Not(op)) = (neg, x.op.clone()) {
+                            x.op = *op;
+                        }
+                        Expr::Pred(x)
+                    };
+                    let neg = matches!(p.op, Op::Not(_));
+                    let any = Expr::Or(each.into_iter().map(|x| one(x, neg)).collect());
+                    return if neg { Expr::Not(Box::new(any)) } else { any };
+                }
             }
             Expr::Pred(p)
         }

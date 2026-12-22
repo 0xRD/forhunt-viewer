@@ -4,7 +4,7 @@ members = ["crates/fhv-engine", "crates/fhv-netlog", "crates/fhv-jsonlog", "crat
 default-members = ["crates/fhv-app"]
 
 [workspace.package]
-version = "0.13.0"
+version = "0.13.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -13,9 +13,9 @@ homepage = "https://github.com/0xRD/forhunt-viewer"
 authors = ["0xRD"]
 
 [workspace.dependencies]
-fhv-engine = { path = "crates/fhv-engine", version = "0.13.0" }
-fhv-netlog = { path = "crates/fhv-netlog", version = "0.13.0" }
-fhv-jsonlog = { path = "crates/fhv-jsonlog", version = "0.13.0" }
+fhv-engine = { path = "crates/fhv-engine", version = "0.13.1" }
+fhv-netlog = { path = "crates/fhv-netlog", version = "0.13.1" }
+fhv-jsonlog = { path = "crates/fhv-jsonlog", version = "0.13.1" }
 anyhow = "1"
 thiserror = "2"
 # Pure Rust: we hash ~192 KiB per file; no C toolchain needed for cross builds.

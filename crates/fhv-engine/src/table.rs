@@ -57,6 +57,8 @@ pub struct Table {
     opts: OpenOptions,
     tables: Tables,
     source: OnceLock<Source>,
+    /// The input when it was opened, to tell if it changed since.
+    seen: Seen,
     index: RwLock<RowIndex>,
     pub progress: Progress,
     /// Content key of the input + options (index cache, transcoded copy).
@@ -231,11 +233,99 @@ pub fn file_key(path: &Path) -> Result<String> {
     Ok(h.finalize().to_hex()[..32].to_string())
 }
 
+/// What became of the input file since it was opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OnDisk {
+    #[default]
+    Same,
+    /// Longer, and the part that was opened reads the same (a live log).
+    Grown,
+    /// Another file has its name, or it was rewritten after a copy of it was
+    /// made to read it: the rows are those of the file as it was opened.
+    Replaced,
+    /// Written over: rows, filters and counts mix old and new content.
+    Changed,
+}
+
+struct Seen {
+    file: File,
+    stamp: Stamp,
+    sample: String,
+}
+
+/// Length and modification time.
+type Stamp = (u64, Option<std::time::SystemTime>);
+
+fn stamp(m: &fs::Metadata) -> Stamp {
+    (m.len(), m.modified().ok())
+}
+
+impl Seen {
+    fn new(path: &Path) -> Result<Seen> {
+        let file = File::open(path)?;
+        let stamp = stamp(&file.metadata()?);
+        let sample = if file.metadata()?.is_file() {
+            sample(&file, stamp.0)?
+        } else {
+            String::new()
+        };
+        Ok(Seen {
+            file,
+            stamp,
+            sample,
+        })
+    }
+}
+
+/// Hash of the first, middle and last 64 KiB of the first `len` bytes.
+fn sample(file: &File, len: u64) -> Result<String> {
+    const PART: u64 = 64 << 10;
+    let mut h = blake3::Hasher::new();
+    let mut b = Vec::new();
+    for off in [0, len / 2, len.saturating_sub(PART)] {
+        b.resize(PART.min(len - off) as usize, 0);
+        crate::source::read_exact_at(file, &mut b, off)?;
+        h.update(&b);
+    }
+    Ok(h.finalize().to_hex()[..32].to_string())
+}
+
 impl Table {
+    /// Hash of samples of the input's content when it was opened.
+    pub fn sample(&self) -> &str {
+        &self.seen.sample
+    }
+
+    /// Compares the input with what it was when it was opened. Reads little
+    /// more than its size and time.
+    pub fn on_disk(&self) -> OnDisk {
+        let Ok(now) = self.seen.file.metadata() else {
+            return OnDisk::Same;
+        };
+        if stamp(&now) != self.seen.stamp {
+            let len = self.seen.stamp.0;
+            let same = || sample(&self.seen.file, len).is_ok_and(|s| s == self.seen.sample);
+            return if now.len() > len && same() {
+                OnDisk::Grown
+            } else if self.encoding.needs_transcoding() {
+                OnDisk::Replaced
+            } else {
+                OnDisk::Changed
+            };
+        }
+        // A file that is gone (an unplugged disk, a cache emptied) can still
+        // be read, or gives an error that says so.
+        match fs::metadata(&self.path) {
+            Ok(m) if stamp(&m) != self.seen.stamp => OnDisk::Replaced,
+            _ => OnDisk::Same,
+        }
+    }
+
     /// Opens `path` read-only and detects encoding, dialect and header.
     /// Fast (reads the first MiB); call [`Table::build`] next, from a worker.
     pub fn open(path: &Path, opts: OpenOptions) -> Result<Table> {
         let meta = fs::metadata(path)?;
+        let seen = Seen::new(path)?;
         if meta.is_dir() {
             return Err(Error::Other(format!("{} is a directory", path.display())));
         }
@@ -323,6 +413,7 @@ impl Table {
             opts,
             tables,
             source: OnceLock::new(),
+            seen,
             index: RwLock::new(RowIndex::default()),
             progress: Progress::default(),
         };
@@ -521,11 +612,7 @@ impl Table {
     /// original file or its transcoded copy), for random access during a
     /// sort. Dropped by the caller as soon as it is done.
     pub fn map_data(&self) -> Result<memmap2::Mmap> {
-        let src = self.source()?;
-        let f = File::open(src.path())?;
-        // SAFETY: read-only mapping of a file nothing writes to (see
-        // `Source::open`).
-        Ok(unsafe { memmap2::Mmap::map(&f)? })
+        Ok(self.source()?.map()?)
     }
 
     pub fn header_rows(&self) -> u64 {
@@ -594,6 +681,8 @@ impl Table {
             return Ok(());
         }
         let n = (end - range.start) as usize;
+        // Nothing of the rows read before may stay if this read fails.
+        out.cells.iter_mut().for_each(String::clear);
         if out.cells.len() < n * ncols {
             out.cells.resize(n * ncols, String::new());
         }
@@ -643,6 +732,7 @@ impl Table {
         out.nfields.clear();
         out.ids.clear();
         let n = rows.len();
+        out.cells.iter_mut().for_each(String::clear);
         if out.cells.len() < n * ncols {
             out.cells.resize(n * ncols, String::new());
         }

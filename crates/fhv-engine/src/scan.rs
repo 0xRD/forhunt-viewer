@@ -18,8 +18,9 @@
 //! chunk, the run that matches the exit state of the previous chunk.
 
 /// Bump when the parsing semantics change (row or field boundaries,
-/// unquoting): cached indexes built with another version are not reused.
-pub const PARSER_VERSION: u32 = 1;
+/// unquoting) or a column is given another kind: cached indexes built with
+/// another version are not reused.
+pub const PARSER_VERSION: u32 = 2;
 
 pub const S: u8 = 0;
 pub const U: u8 = 1;

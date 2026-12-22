@@ -154,6 +154,18 @@ pub(crate) fn leads(line: &str, at: usize) -> bool {
         })
 }
 
+/// [`leads`], and at most `words` words of the message come before: free
+/// text without quotes can hold another vendor's mark as well.
+pub(crate) fn early(line: &str, at: usize, words: usize) -> bool {
+    let body = header(line).body;
+    let from = (body.as_ptr() as usize).saturating_sub(line.as_ptr() as usize);
+    // In the header itself: nobody else's words.
+    let Some(before) = line.get(from..at) else {
+        return true;
+    };
+    leads(line, at) && before.split_whitespace().count() <= words
+}
+
 fn nil(s: &str) -> &str {
     if s == "-" { "" } else { s }
 }
@@ -206,7 +218,11 @@ fn read_pairs(s: &str, escaped: bool) -> Pairs<'_> {
     let mut open = [false; 2];
     let b = s.as_bytes();
     let mut out = Pairs::new();
-    let mut i = 0;
+    // `<134>date=2026-03-02 time=...`: the priority touches the first pair.
+    let mut i = match b.iter().position(|c| *c == b'>') {
+        Some(n @ 2..=4) if b[0] == b'<' && b[1..n].iter().all(u8::is_ascii_digit) => n + 1,
+        _ => 0,
+    };
     let sep = |c: u8| c == b' ' || c == b',' || c == b'\t';
     while i < b.len() {
         if sep(b[i]) {

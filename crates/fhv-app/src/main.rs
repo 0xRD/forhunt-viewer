@@ -35,6 +35,8 @@ mod settings;
 mod sigma;
 mod sigma_ui;
 mod tab;
+#[cfg(test)]
+mod tests_logs_audit;
 mod theme;
 mod tz;
 #[cfg(test)]
@@ -43,6 +45,8 @@ mod ui_tests;
 mod ui_tests_appearance;
 #[cfg(test)]
 mod ui_tests_around;
+#[cfg(test)]
+mod ui_tests_audit;
 #[cfg(test)]
 mod ui_tests_columns;
 #[cfg(test)]

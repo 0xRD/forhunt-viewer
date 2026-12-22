@@ -787,6 +787,21 @@ pub fn parse_operand(b: &[u8], f: Fmt) -> Option<(i64, i64, bool)> {
     .or_else(|| parse_zoned(b, f))
 }
 
+/// The cell is a time written with an offset that is not UTC's: what it
+/// reads is not the UTC time.
+pub fn shifted(cell: &[u8], f: Fmt) -> bool {
+    let b = trim(cell);
+    let b = b.strip_suffix(b"]").unwrap_or(b);
+    let zero = [
+        "Z", "UTC", "GMT", "UT", "+00:00", "-00:00", "+0000", "-0000", "+00", "-00",
+    ];
+    f.shape == Shape::Text
+        && parse_zoned(cell, f).is_some_and(|(_, _, zoned)| zoned)
+        && !zero.iter().any(|z| {
+            b.len() >= z.len() && b[b.len() - z.len()..].eq_ignore_ascii_case(z.as_bytes())
+        })
+}
+
 /// Date text, with the kind of text it was.
 fn parse_text(b: &[u8], f: &Fmt) -> Option<(i64, i64, bool, Hint)> {
     let mut b = trim(b);
@@ -874,6 +889,10 @@ fn year_last(b: &[u8], f: &Fmt) -> Option<(i64, i64, bool, Hint)> {
     let y = c.num(4, 4)? as i64;
     let day = date_ticks(y, m, d)?;
     if c.done() {
+        // `6.1.7601` is a version of Windows.
+        if sep == b'.' && !(1900..=2100).contains(&y) {
+            return None;
+        }
         return Some((day, DAY, false, Hint::Numeric));
     }
     c.eat(b',');

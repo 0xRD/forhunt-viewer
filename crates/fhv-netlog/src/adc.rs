@@ -218,6 +218,16 @@ pub fn netscaler(line: &str, h: &Header) -> Option<Record> {
     // What the client sent (its browser) comes last: of a name given twice,
     // the first value counts.
     let mut seen: Vec<&str> = Vec::new();
+    // The user name comes before the address and can hold ` - Client_ip x`.
+    // The context (`name@address`) tells; else the last one before the
+    // virtual server.
+    let session = body.split(" - SessionId").next().unwrap_or("");
+    let context = body.find("Context ").and_then(|i| {
+        let (_, a) = session.get(i..)?.rsplit_once('@')?;
+        crate::is_ip(a.trim()).then(|| a.trim())
+    });
+    let mut clients: Vec<&str> = Vec::new();
+    let mut server = false;
     for part in unquoted_parts(body) {
         let part = part.trim();
         let mut words = part.splitn(2, ' ');
@@ -232,6 +242,10 @@ pub fn netscaler(line: &str, h: &Header) -> Option<Record> {
             (k, v) = (a, b.trim());
         }
         let v = v.trim_matches('"').trim();
+        server |= k == "Vserver";
+        if matches!(k, "Client_ip" | "ClientIP") && !server && crate::is_ip(v) {
+            clients.push(v);
+        }
         if matches!(
             k,
             "Client_ip" | "ClientIP" | "Remote_ip" | "ClientPort" | "Source" | "Destination"
@@ -292,6 +306,14 @@ pub fn netscaler(line: &str, h: &Header) -> Option<Record> {
             _ if k.starts_with(|c: char| c.is_ascii_uppercase()) => r.more(k, v),
             _ => {}
         }
+    }
+    if clients.iter().any(|c| *c != clients[0]) {
+        let a = context.or(clients.last().copied()).unwrap_or("");
+        r.set(F::SrcIp, a);
+        r.more(
+            "ClientNote",
+            "several client addresses in this line: see Raw",
+        );
     }
     if !r.has(F::User)
         && let Some(c) = NS_CTX.captures(body)

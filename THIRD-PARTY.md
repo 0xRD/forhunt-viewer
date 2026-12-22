@@ -178,8 +178,8 @@ Some are platform-specific and only in the build for that OS.
 | fax | 0.2.7 | MIT | https://github.com/pdf-rs/fax |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 | https://github.com/image-rs/fdeflate |
 | fearless_simd | 0.4.1 | Apache-2.0 OR MIT | https://github.com/linebender/fearless_simd |
-| fhv-jsonlog | 0.13.0 | MIT OR Apache-2.0 | https://github.com/0xRD/forhunt-viewer |
-| fhv-netlog | 0.13.0 | MIT OR Apache-2.0 | https://github.com/0xRD/forhunt-viewer |
+| fhv-jsonlog | 0.13.1 | MIT OR Apache-2.0 | https://github.com/0xRD/forhunt-viewer |
+| fhv-netlog | 0.13.1 | MIT OR Apache-2.0 | https://github.com/0xRD/forhunt-viewer |
 | filetime | 0.2.30 | MIT/Apache-2.0 | https://github.com/alexcrichton/filetime |
 | fixedbitset | 0.5.7 | MIT OR Apache-2.0 | https://github.com/petgraph/fixedbitset |
 | flate2 | 1.1.10 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs |

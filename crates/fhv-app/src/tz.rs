@@ -53,13 +53,13 @@ impl Display {
     }
 
     /// The cell converted to the display zone, or `None` to show it as is
-    /// (UTC display of a column whose text is the instant as written).
-    /// Columns whose cells are numbers, or read with an assumed zone or
-    /// year, always show the parsed time (D-051).
+    /// (UTC display of a cell whose text is the UTC time). Cells that are
+    /// numbers, are read with an assumed zone or year (D-051) or have
+    /// another offset always show the parsed time.
     pub fn convert(&self, cell: &str, f: impl Into<Fmt>) -> Option<String> {
         let f = f.into();
         let ticks = time::parse(cell.as_bytes(), f)?;
-        if self.tz.is_none() && !f.rewrites() {
+        if self.tz.is_none() && !f.rewrites() && !time::shifted(cell.as_bytes(), f) {
             return None;
         }
         Some(self.instant(ticks))
@@ -160,6 +160,24 @@ mod tests {
                 .is_none()
         );
         assert!(Display::new("Not/AZone").is_utc());
+        // Another offset is converted, in UTC too.
+        let utc = |s: &str| Display::new("UTC").convert(s, Order::Ymd);
+        assert_eq!(
+            utc("2024-03-31T19:21:00+02:00").as_deref(),
+            Some("2024-03-31 17:21:00.0000000")
+        );
+        assert_eq!(
+            utc("[31/Mar/2024:19:21:00 -0500]").as_deref(),
+            Some("2024-04-01 00:21:00.0000000")
+        );
+        for same in [
+            "2024-03-31T17:21:00Z",
+            "2024-03-31 17:21:00 +00:00",
+            "Fri, 01 Mar 2024 12:34:56 GMT",
+            "2024-03-31 17:21:00",
+        ] {
+            assert_eq!(utc(same), None, "{same}");
+        }
         // Epoch numbers show as times, in UTC too.
         let epoch = Fmt::shape(fhv_engine::time::Shape::EpochS);
         assert_eq!(

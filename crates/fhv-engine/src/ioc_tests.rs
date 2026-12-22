@@ -509,3 +509,72 @@ fn urls_inside_urls() {
         ],
     );
 }
+
+/// `[LEVEL] text` is not JSON: its backslashes are plain ones.
+#[test]
+fn a_bracketed_message_is_not_json() {
+    for (cell, all) in [
+        (r"[INFO] logon AzureAD\bob@evil.com", "E-mail bob@evil.com"),
+        (r"[INFO] logon AzureAD\tom@evil.com", "E-mail tom@evil.com"),
+        (r"[SMB] open \\8.8.4.4\share", "IPv4 8.8.4.4"),
+        (r"[SMB] open \\bad-site.ru\share", "Domain bad-site.ru"),
+        (r"[4] \\files.evil.com\c$\a.exe", "Domain files.evil.com"),
+    ] {
+        let found = find("Details", cell);
+        assert!(found.contains(&all.to_string()), "{cell}: {found:?}");
+        assert!(
+            !found
+                .iter()
+                .any(|x| x.ends_with(" ob@evil.com") || x.ends_with(" om@evil.com"))
+        );
+    }
+    assert!(
+        !find("Details", r"[2024-01-01] C:\data\nas-evil.com")
+            .contains(&"Domain as-evil.com".to_string())
+    );
+    // Real JSON, whole or cut short, still is.
+    has(
+        r#"{"m":"x\nevil.com\n8.8.8.8"}"#,
+        &["Domain evil.com", "IPv4 8.8.8.8"],
+    );
+    has(
+        r#"[{"m":"x\nevil.com\n8.8.8.8 and then"#,
+        &["Domain evil.com", "IPv4 8.8.8.8"],
+    );
+    has(r#"[1, "x\nevil.com"]"#, &["Domain evil.com"]);
+}
+
+#[test]
+fn hosts_after_unc_and_interface_names() {
+    has(r"\??\UNC\8.8.4.4\share\a.exe", &["IPv4 8.8.4.4"]);
+    has(
+        r"\\?\unc\files.evil.com\share\a.exe",
+        &["Domain files.evil.com"],
+    );
+    has(
+        "access-list outside_in denied tcp outside/8.8.8.8(40000) -> inside/10.0.0.5(443)",
+        &["IPv4 8.8.8.8", "IPv4 10.0.0.5"],
+    );
+}
+
+/// In a field that holds a host, the name is one whatever its case and
+/// suffix: a miss there is a lost lead.
+#[test]
+fn hosts_by_their_field() {
+    for n in [
+        "Evil.Com",
+        "eViL.CoM",
+        "c2.Evil.Zip",
+        "evil.bmw",
+        "x.newtld",
+    ] {
+        let want = format!("Domain {}", n.to_lowercase());
+        assert_eq!(find("QueryName", n), [want], "{n}");
+    }
+    assert!(find("QueryName", "setup.exe").is_empty());
+    // Free text keeps its caution.
+    assert!(find("", "System.Net and evil.bmw and x.newtld").is_empty());
+    // Delegated, if not listed for free text: public.
+    assert_eq!(internal(Kind::Domain, "evil.bmw"), None);
+    assert!(internal(Kind::Domain, "x.newtld").is_some());
+}

@@ -18,7 +18,11 @@ static START: LazyLock<Regex> = LazyLock::new(|| {
 
 pub fn detect(line: &str) -> bool {
     // Cheap test first: two commas around a date.
-    line.contains(',') && START.is_match(line)
+    line.contains(',')
+        && START
+            .captures(line)
+            .and_then(|c| c.get(1))
+            .is_some_and(|m| text::early(line, m.start(), 4))
 }
 
 /// Fields 7 to 30, shared by the session logs.
@@ -459,9 +463,14 @@ fn system(r: &mut Record, event: &str, msg: &str) {
                 .find(|u| !u.eq_ignore_ascii_case("authentication"))
         });
     r.set(F::User, user.as_deref().unwrap_or(""));
-    if let Some(c) = FROM.captures(msg)
-        && is_ip(&c[1])
-    {
+    // `From: address` ends the message: a user name before it can hold the
+    // same words.
+    let ends = |c: &regex::Captures| {
+        c[0].get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("from:"))
+    };
+    let from = || FROM.captures_iter(msg).filter(|c| is_ip(&c[1]));
+    if let Some(c) = from().filter(ends).last().or_else(|| from().next()) {
         r.set(F::SrcIp, &c[1]);
     }
     let e = event.to_ascii_lowercase();

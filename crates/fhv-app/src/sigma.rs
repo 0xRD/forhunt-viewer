@@ -904,12 +904,13 @@ fn candidates(table: &fhv_engine::Table, cols: &Cols, set: &RuleSet) -> Option<R
             }
         }
     }
-    let eid_rows: HashMap<u32, &RoaringBitmap> = ed
-        .values
-        .iter()
-        .zip(&ed.bitmaps)
-        .filter_map(|(v, b)| Some((v.trim().parse::<u32>().ok()?, b)))
-        .collect();
+    // `4624` and `04624` are one id.
+    let mut eid_rows: HashMap<u32, RoaringBitmap> = HashMap::new();
+    for (v, b) in ed.values.iter().zip(&ed.bitmaps) {
+        if let Ok(id) = v.trim().parse() {
+            *eid_rows.entry(id).or_default() |= b;
+        }
+    }
     let mut out = RoaringBitmap::new();
     for (v, rows) in cd.values.iter().zip(&cd.bitmaps) {
         let mine = by.get(&v.trim().to_lowercase()).cloned().flatten();
@@ -931,7 +932,7 @@ fn candidates(table: &fhv_engine::Table, cols: &Cols, set: &RuleSet) -> Option<R
                 let mut u = RoaringBitmap::new();
                 for e in ids {
                     if let Some(b) = eid_rows.get(&e) {
-                        u |= *b;
+                        u |= b;
                     }
                 }
                 u &= rows;

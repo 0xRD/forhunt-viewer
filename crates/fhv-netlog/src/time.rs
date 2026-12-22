@@ -348,6 +348,22 @@ pub fn any(s: &str) -> Option<(Stamp, &str)> {
     iso(s).or_else(|| month_first(s))
 }
 
+/// `s`, when `AM` or `PM` follows its time, on 24 hours.
+pub fn half_day(mut s: Stamp, rest: &str) -> Stamp {
+    let mut words = rest.split_whitespace();
+    let pm = match words.next() {
+        Some(w) if w.eq_ignore_ascii_case("pm") => 12,
+        Some(w) if w.eq_ignore_ascii_case("am") => 0,
+        _ => return s,
+    };
+    let h = s.secs.rem_euclid(86_400) / 3600;
+    if (1..=12).contains(&h) {
+        s.secs += (h % 12 + pm - h) * 3600;
+    }
+    s.offset = s.offset.or_else(|| zone(words.next()?));
+    s
+}
+
 /// `03/01/2024:12:00:00`: month first unless that is impossible or
 /// `month` (from the syslog header) says otherwise.
 pub fn slashed(s: &str, month: Option<u32>) -> Option<(Stamp, &str)> {
