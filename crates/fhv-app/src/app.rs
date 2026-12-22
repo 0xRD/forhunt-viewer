@@ -8,6 +8,7 @@ use fhv_engine::sort::SortKey;
 use std::path::{Path, PathBuf};
 
 use crate::around;
+use crate::convert::{Conversion, Converted, Reader};
 use crate::grid::{self, Callbacks, Style};
 use crate::session;
 use crate::settings::RowNumMode;
@@ -40,7 +41,7 @@ const OPS: &[&str] = &[
 ];
 
 /// Start page: what can be opened.
-const FORMATS: [(&str, &str); 7] = [
+const FORMATS: [(&str, &str); 8] = [
     (
         "CSV / TSV",
         "timelines from forhunt, EvtxECmd, MFTECmd, Hayabusa, plaso…",
@@ -56,6 +57,10 @@ const FORMATS: [(&str, &str); 7] = [
         "SYSTEM, SOFTWARE, SAM, NTUSER.DAT, Amcache.hve",
     ),
     ("Outlook (.ost, .pst)", "messages, attachments and contacts"),
+    (
+        "Firewall and VPN logs",
+        "one timeline with the same columns for every vendor below",
+    ),
     ("Evidence folder", "all of the above found inside it"),
 ];
 
@@ -332,23 +337,25 @@ impl App {
     }
 
     /// Opens a CSV in a new tab (or switches to it if already open); event
-    /// logs and NTFS files are parsed by forhunt first.
+    /// logs and NTFS files are parsed by forhunt first, firewall and VPN
+    /// logs by `netlog`.
     pub fn open(&mut self, path: &Path) {
         self.open_many(vec![path.to_path_buf()]);
     }
 
     /// Opens files picked or dropped together: CSVs each in a tab, all the
-    /// forhunt evidence (EVTX, $MFT, $J, prefetch, hives, mailboxes, folders) as one timeline.
+    /// forhunt evidence (EVTX, $MFT, $J, prefetch, hives, mailboxes, folders) as one timeline,
+    /// and all the firewall and VPN logs as another.
     pub fn open_many(&mut self, paths: Vec<PathBuf>) {
         let (evidence, csvs): (Vec<PathBuf>, Vec<PathBuf>) = paths
             .into_iter()
             .partition(|p| crate::convert::is_evidence(p));
+        let (logs, csvs): (Vec<PathBuf>, Vec<PathBuf>) =
+            csvs.into_iter().partition(|p| crate::netlog::is_log(p));
         for p in csvs {
-            if self.open_table(&p) {
-                self.settings.add_recent(p);
-                self.settings.save();
-            }
+            self.open_plain(p);
         }
+        self.open_logs(logs);
         if !evidence.is_empty() {
             for p in &evidence {
                 self.settings.add_recent(p.clone());
@@ -357,6 +364,27 @@ impl App {
             self.conversions
                 .push(crate::convert::Conversion::start(evidence, &self.cache_dir));
         }
+    }
+
+    /// Opens a file as the table it is, whatever it looks like.
+    fn open_plain(&mut self, p: PathBuf) {
+        if self.open_table(&p) {
+            self.settings.add_recent(p);
+            self.settings.save();
+        }
+    }
+
+    /// Opens firewall and VPN logs together as one timeline.
+    fn open_logs(&mut self, logs: Vec<PathBuf>) {
+        if logs.is_empty() {
+            return;
+        }
+        for p in &logs {
+            self.settings.add_recent(p.clone());
+        }
+        self.settings.save();
+        self.conversions
+            .push(crate::convert::Conversion::netlog(logs, &self.cache_dir));
     }
 
     fn open_table(&mut self, path: &Path) -> bool {
@@ -388,42 +416,10 @@ impl App {
             };
             let c = self.conversions.remove(i);
             match r {
-                Ok(done) => {
-                    if self.open_table(&done.csv) {
-                        if let Some(t) = self.tabs.get_mut(self.active) {
-                            t.origin = Some((c.label.clone(), c.evidence.clone()));
-                            t.inputs = c.inputs.clone();
-                            // forhunt writes in input order (file by file):
-                            // show one timeline, oldest first.
-                            if t.sort.is_empty()
-                                && let Some(col) =
-                                    t.table.columns.iter().position(|n| n == "TimeCreated")
-                            {
-                                t.sort.push(SortKey { col, desc: false });
-                                t.requery();
-                            }
-                            t.status = Some(if done.cached {
-                                format!("{}: parsed earlier by forhunt (cache)", c.label)
-                            } else {
-                                format!(
-                                    "{}: {} events parsed by forhunt {} in {:.1} s",
-                                    c.label,
-                                    fmt_n(done.events),
-                                    crate::convert::FORHUNT_VERSION,
-                                    c.started.elapsed().as_secs_f64()
-                                )
-                            });
-                        }
-                        // `forhunt show <id> -p <evidence>` points at these inputs.
-                        self.settings.evidence = c.evidence.clone();
-                        self.settings.save();
-                    }
-                    if !done.warnings.is_empty() {
-                        self.warning = Some(format!(
-                            "forhunt warnings for {}:\n{}",
-                            c.label,
-                            done.warnings.join("\n")
-                        ));
+                Ok(all) => {
+                    let n = all.len();
+                    for done in all {
+                        self.open_converted(&c, done, n > 1);
                     }
                 }
                 Err(e) if e == "cancelled" => {}
@@ -433,11 +429,73 @@ impl App {
         !self.conversions.is_empty()
     }
 
+    /// Opens the CSV of a conversion; `both` when the folder gave one of
+    /// each kind.
+    fn open_converted(&mut self, c: &Conversion, done: Converted, both: bool) {
+        let logs = done.reader == Reader::Netlog;
+        let label = if both && logs {
+            format!("{} (firewall / VPN)", c.label)
+        } else {
+            c.label.clone()
+        };
+        if self.open_table(&done.csv) {
+            if let Some(t) = self.tabs.get_mut(self.active) {
+                t.origin = Some((label.clone(), c.evidence.clone()));
+                t.inputs = c.inputs.clone();
+                // Written in input order (file by file): show one timeline,
+                // oldest first.
+                if t.sort.is_empty()
+                    && let Some(col) = t.table.columns.iter().position(|n| n == "TimeCreated")
+                {
+                    t.sort.push(SortKey { col, desc: false });
+                    t.requery();
+                }
+                t.status = Some(match (logs, done.cached) {
+                    (true, true) => format!("{label}: {}, parsed earlier (cache)", done.summary),
+                    (true, false) => format!(
+                        "{label}: {} events in {:.1} s: {}",
+                        fmt_n(done.events),
+                        c.started.elapsed().as_secs_f64(),
+                        done.summary
+                    ),
+                    (false, true) => format!("{label}: parsed earlier by forhunt (cache)"),
+                    (false, false) => format!(
+                        "{label}: {} events parsed by forhunt {} in {:.1} s",
+                        fmt_n(done.events),
+                        crate::convert::FORHUNT_VERSION,
+                        c.started.elapsed().as_secs_f64()
+                    ),
+                });
+            }
+            if !logs {
+                // `forhunt show <id> -p <evidence>` points at these inputs.
+                self.settings.evidence = c.evidence.clone();
+                self.settings.save();
+            }
+        }
+        if !done.warnings.is_empty() {
+            let who = if logs {
+                "Notes on"
+            } else {
+                "forhunt warnings for"
+            };
+            let text = format!("{who} {label}:\n{}", done.warnings.join("\n"));
+            // A folder may give both.
+            self.warning = Some(match self.warning.take().filter(|_| both) {
+                Some(w) => format!("{w}\n\n{text}"),
+                None => text,
+            });
+        }
+    }
+
     /// One line per running conversion: progress and Cancel.
     fn conversions_ui(&mut self, ui: &mut Ui) {
         for c in &self.conversions {
             ui.horizontal(|ui| {
-                let text = format!("forhunt: parsing {}", c.label);
+                let text = match c.reader {
+                    Reader::Forhunt => format!("forhunt: parsing {}", c.label),
+                    Reader::Netlog => format!("Firewall / VPN log: reading {}", c.label),
+                };
                 match c.fraction() {
                     Some(f) => {
                         ui.add(
@@ -461,15 +519,34 @@ impl App {
     fn open_dialog(&mut self) {
         if let Some(files) = rfd::FileDialog::new()
             .add_filter(
-                "CSV and evidence",
+                "CSV, logs and evidence",
                 &[
-                    "csv", "tsv", "txt", "tab", "psv", "evtx", "pf", "hve", "dat", "ost", "pst",
+                    "csv", "tsv", "txt", "tab", "psv", "log", "gz", "evtx", "pf", "hve", "dat",
+                    "ost", "pst",
                 ],
             )
             .add_filter("All files", &["*"])
             .pick_files()
         {
             self.open_many(files);
+        }
+    }
+
+    /// Opens files as what the user says they are.
+    fn open_as_dialog(&mut self, logs: bool) {
+        if let Some(files) = rfd::FileDialog::new().pick_files() {
+            self.open_as(files, logs);
+        }
+    }
+
+    /// As firewall / VPN logs, or as plain tables.
+    pub fn open_as(&mut self, files: Vec<PathBuf>, logs: bool) {
+        if logs {
+            self.open_logs(files);
+        } else {
+            for p in files {
+                self.open_plain(p);
+            }
         }
     }
 
@@ -906,10 +983,20 @@ impl App {
             "Open evidence folder…",
             "",
             "every .evtx / $MFT / $J / .pf / registry hive / .ost / .pst inside, parsed by \
-             forhunt into one timeline",
+             forhunt into one timeline; its firewall and VPN logs in another",
         ) {
             self.open_folder_dialog();
         }
+        widgets::menu_button(ui, "Open as", |ui| {
+            let tip = "for a log that opened as plain text; lines no parser knows are kept";
+            if widgets::entry(ui, true, "Firewall / VPN log…", "", tip) {
+                self.open_as_dialog(true);
+            }
+            let tip = "the lines as they are, without looking for a known log format";
+            if widgets::entry(ui, true, "Plain text or CSV…", "", tip) {
+                self.open_as_dialog(false);
+            }
+        });
         let recent = self.settings.recent.clone();
         ui.add_enabled_ui(!recent.is_empty(), |ui| {
             widgets::menu_button(ui, "Open recent", |ui| {
@@ -2191,6 +2278,27 @@ impl App {
                                     ui.end_row();
                                 }
                             });
+                        ui.add_space(8.0);
+                        widgets::section(ui, "Supported firewalls and VPNs");
+                        egui::Grid::new("vendors")
+                            .num_columns(2)
+                            .min_row_height(14.0)
+                            .spacing([16.0, 4.0])
+                            .show(ui, |ui| {
+                                for s in fhv_netlog::SUPPORTED {
+                                    let tip = if s.vpn.is_empty() {
+                                        s.formats.to_string()
+                                    } else {
+                                        format!("{}\nVPN: {}", s.formats, s.vpn)
+                                    };
+                                    ui.label(s.vendor).on_hover_text(&tip);
+                                    ui.label(RichText::new(s.products).weak())
+                                        .on_hover_text(tip);
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(6.0);
+                        widgets::hint(ui, "Other vendors: CEF and LEEF messages are read too.");
                         ui.add_space(6.0);
                         widgets::hint(
                             ui,

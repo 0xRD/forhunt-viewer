@@ -34,9 +34,21 @@ pub fn is_evidence(path: &Path) -> bool {
         .any(|a| a.sniff(head) || (a.matches_name(path) && head.contains(&0)))
 }
 
+/// Who read the files of a conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reader {
+    /// Windows evidence.
+    Forhunt,
+    /// Firewall and VPN logs (`netlog.rs`).
+    Netlog,
+}
+
 pub struct Converted {
+    pub reader: Reader,
     pub csv: PathBuf,
     pub events: u64,
+    /// The products found, for firewall and VPN logs.
+    pub summary: String,
     pub warnings: Vec<String>,
     pub cached: bool,
 }
@@ -44,6 +56,7 @@ pub struct Converted {
 /// One background conversion.
 pub struct Conversion {
     pub label: String,
+    pub reader: Reader,
     /// The evidence, for `forhunt show <id> -p <evidence>`.
     pub evidence: String,
     /// The files and folders being parsed.
@@ -52,27 +65,42 @@ pub struct Conversion {
     pub total: Arc<AtomicU64>,
     pub cancel: Arc<AtomicBool>,
     pub started: Instant,
-    rx: Receiver<Result<Converted, String>>,
+    rx: Receiver<Result<Vec<Converted>, String>>,
 }
 
 impl Conversion {
     /// Starts converting `inputs` (files and folders, opened together as
-    /// one timeline) into a CSV under `cache/forhunt/`.
+    /// one timeline) into a CSV under `cache/forhunt/`. Firewall and VPN
+    /// logs inside the folders become a second one.
     pub fn start(inputs: Vec<PathBuf>, cache: &Path) -> Conversion {
+        Conversion::spawn(Reader::Forhunt, inputs, cache)
+    }
+
+    /// Starts converting firewall and VPN logs into one CSV under
+    /// `cache/netlog/`.
+    pub fn netlog(inputs: Vec<PathBuf>, cache: &Path) -> Conversion {
+        Conversion::spawn(Reader::Netlog, inputs, cache)
+    }
+
+    fn spawn(reader: Reader, inputs: Vec<PathBuf>, cache: &Path) -> Conversion {
         let label = label(&inputs);
         let evidence = evidence_arg(&inputs);
         let done = Arc::new(AtomicU64::new(0));
         let total = Arc::new(AtomicU64::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
-        let dir = cache.join("forhunt");
+        let cache = cache.to_path_buf();
         let kept = inputs.clone();
         let job = {
             let (done, total, cancel) = (done.clone(), total.clone(), cancel.clone());
             let label = label.clone();
             move || {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run(&inputs, &dir, &label, &done, &total, &cancel)
+                    let job = (&*done, &*total, &*cancel);
+                    match reader {
+                        Reader::Forhunt => run_evidence(&inputs, &cache, &label, job),
+                        Reader::Netlog => run_netlog(&inputs, &cache, &label, job).map(|c| vec![c]),
+                    }
                 }));
                 let _ = tx.send(match r {
                     Ok(r) => r,
@@ -87,6 +115,7 @@ impl Conversion {
             .spawn(job);
         Conversion {
             label,
+            reader,
             evidence,
             inputs: kept,
             done,
@@ -97,8 +126,8 @@ impl Conversion {
         }
     }
 
-    /// The result once finished.
-    pub fn poll(&self) -> Option<Result<Converted, String>> {
+    /// The result once finished (never an empty list).
+    pub fn poll(&self) -> Option<Result<Vec<Converted>, String>> {
         match self.rx.try_recv() {
             Ok(r) => Some(r),
             Err(TryRecvError::Empty) => None,
@@ -111,6 +140,53 @@ impl Conversion {
         let t = self.total.load(Ordering::Relaxed);
         (t > 0).then(|| (self.done.load(Ordering::Relaxed) as f64 / t as f64).min(1.0) as f32)
     }
+}
+
+/// Progress so far, its end, and whether to stop.
+type Job<'a> = (&'a AtomicU64, &'a AtomicU64, &'a AtomicBool);
+
+fn run_netlog(
+    inputs: &[PathBuf],
+    cache: &Path,
+    label: &str,
+    (done, total, cancel): Job,
+) -> Result<Converted, String> {
+    crate::netlog::run(inputs, &cache.join("netlog"), label, done, total, cancel)
+}
+
+/// forhunt's evidence, then the firewall logs of the folders. A folder
+/// holding only one of them is no error.
+fn run_evidence(
+    inputs: &[PathBuf],
+    cache: &Path,
+    label: &str,
+    job: Job,
+) -> Result<Vec<Converted>, String> {
+    let logs = crate::netlog::find(inputs, job.2);
+    let first = run(inputs, &cache.join("forhunt"), label, job.0, job.1, job.2);
+    if logs.is_empty() || job.2.load(Ordering::Relaxed) {
+        return first.map(|c| vec![c]);
+    }
+    let mut out = match first {
+        Ok(c) => vec![c],
+        Err(e) if e == NOTHING => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    out.push(run_netlog(&logs, cache, label, job)?);
+    Ok(out)
+}
+
+const NOTHING: &str = "no event log, NTFS, prefetch, registry, mail file or firewall log found";
+
+/// A file of this conversion alone, inside `dir`: the same evidence may be
+/// converting twice at once (dropped again while the first parse runs).
+pub fn partial(dir: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    dir.join(format!(
+        ".partial-{}-{}.csv",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 fn run(
@@ -129,7 +205,7 @@ fn run(
     if o.sources.is_empty() {
         // Folders holding nothing come back as "no input matched".
         let why = if o.warnings.iter().all(|w| w.starts_with("no input matched")) {
-            "no event log, NTFS, prefetch, registry or mail file found".to_string()
+            NOTHING.to_string()
         } else {
             o.warnings.join("\n")
         };
@@ -168,22 +244,17 @@ fn run(
         let kept = std::fs::read_to_string(&notes).unwrap_or_default();
         warnings.extend(kept.lines().map(String::from));
         return Ok(Converted {
+            reader: Reader::Forhunt,
             csv,
             events: 0,
+            summary: String::new(),
             warnings,
             cached: true,
         });
     }
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     total.store(o.bytes.max(1), Ordering::Relaxed);
-    // Unique per conversion: the same evidence may be converting twice at
-    // once (dropped again while the first parse runs).
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let tmp = out_dir.join(format!(
-        ".partial-{}-{}.csv",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
+    let tmp = partial(&out_dir);
     let f = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let mut w = BufWriter::with_capacity(1 << 20, f);
     let map = forhunt_core::normalize::FieldMap::default_map();
@@ -222,8 +293,10 @@ fn run(
         warnings.push(damage);
     }
     Ok(Converted {
+        reader: Reader::Forhunt,
         csv,
         events: stats.events,
+        summary: String::new(),
         warnings,
         cached: false,
     })
@@ -276,7 +349,7 @@ fn common_parent(paths: &[PathBuf]) -> Option<PathBuf> {
     Some(base)
 }
 
-fn file_safe(s: &str) -> String {
+pub fn file_safe(s: &str) -> String {
     let out: String = s
         .chars()
         .map(|c| match c {
@@ -333,7 +406,7 @@ mod tests {
         let t = Instant::now();
         loop {
             if let Some(r) = c.poll() {
-                return r;
+                return r.map(|mut v| v.remove(0));
             }
             assert!(t.elapsed().as_secs() < 30, "conversion timed out");
             std::thread::sleep(std::time::Duration::from_millis(10));

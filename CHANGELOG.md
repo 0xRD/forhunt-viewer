@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Firewall and VPN logs** open directly: Palo Alto, Fortinet, Cisco (ASA,
+  FTD, Meraki), Check Point, Juniper, Sophos, SonicWall, Stormshield,
+  WatchGuard, Forcepoint, Ivanti, F5, Citrix NetScaler, pfSense / OPNsense,
+  Linux (netfilter, OpenVPN, strongSwan) and Windows Firewall, plus CEF and
+  LEEF of any vendor. All give the same columns, in one timeline; every line
+  is kept. Drop the logs, `.gz` included, or a folder that has some.
+- **File > Open as** reads a file as a firewall log, or as plain text.
+- The start page lists the supported vendors.
+
 ## 0.11.0 (2026-12-21)
 
 - **Show events around this time**: right-click a cell (or a field in the
