@@ -5,6 +5,7 @@
 //! columns in the given order. Only the chosen columns are written.
 
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -41,6 +42,8 @@ fn json_str(out: &mut Vec<u8>, s: &str) {
 }
 
 struct Encoder<'a> {
+    /// Rows with more fields than the header has names.
+    longer: AtomicU64,
     table: &'a Table,
     cols: &'a [usize],
     names: Vec<String>,
@@ -61,7 +64,10 @@ impl Encoder<'_> {
     }
 
     fn row(&self, raw: &[u8], spans: &mut Vec<Span>, tmp: &mut Vec<u8>, out: &mut Vec<u8>) {
-        split_row(self.table.tables(), raw, spans);
+        if split_row(self.table.tables(), raw, spans) > self.table.columns.len() {
+            self.longer.fetch_add(1, Ordering::Relaxed);
+        }
+        let from = out.len();
         let quote = self.table.dialect.quote;
         if self.fmt == Format::Jsonl {
             out.push(b'{');
@@ -90,6 +96,9 @@ impl Encoder<'_> {
         }
         if self.fmt == Format::Jsonl {
             out.push(b'}');
+        } else if out.len() == from {
+            // One empty cell: a blank line would be no row at all.
+            out.extend_from_slice(b"\"\"");
         }
         out.push(b'\n');
     }
@@ -104,7 +113,20 @@ pub fn export(
     fmt: Format,
     w: &mut dyn Write,
 ) -> Result<u64> {
+    export_counted(table, rows, cols, fmt, w).map(|(n, _)| n)
+}
+
+/// [`export`], with how many of the rows have more fields than the header:
+/// those fields have no column and are not written.
+pub fn export_counted(
+    table: &Table,
+    rows: &[u32],
+    cols: &[usize],
+    fmt: Format,
+    w: &mut dyn Write,
+) -> Result<(u64, u64)> {
     let enc = Encoder {
+        longer: AtomicU64::new(0),
         table,
         cols,
         names: cols
@@ -174,5 +196,5 @@ pub fn export(
         }
     }
     w.flush()?;
-    Ok(written)
+    Ok((written, enc.longer.into_inner()))
 }

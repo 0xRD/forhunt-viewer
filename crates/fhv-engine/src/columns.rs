@@ -256,7 +256,7 @@ fn profile(table: &Table) -> Result<Vec<Profile>> {
         .collect();
     // Head of the file plus rows spread over it.
     let mut ranges: Vec<std::ops::Range<u64>> = Vec::new();
-    ranges.push(0..n.min(SAMPLE_ROWS / 2));
+    ranges.push(0..if n > SAMPLE_ROWS { SAMPLE_ROWS / 2 } else { n });
     if n > SAMPLE_ROWS {
         let step = n / 64;
         for k in 1..64 {
@@ -281,7 +281,60 @@ fn profile(table: &Table) -> Result<Vec<Profile>> {
             },
         )?;
     }
+    if n > SAMPLE_ROWS {
+        settle_orders(table, &mut profs)?;
+    }
     Ok(profs)
+}
+
+/// Looks at every date of the columns whose sample has no day above 12: a
+/// single one further down tells the day from the month.
+fn settle_orders(table: &Table, profs: &mut [Profile]) -> Result<()> {
+    let open: Vec<usize> = (0..profs.len())
+        .filter(|&c| {
+            let p = &profs[c];
+            p.order.is_none()
+                && p.times * 10 >= p.nonblank * 9
+                && p.hints.iter().any(|h| h.0 == Hint::Numeric)
+        })
+        .collect();
+    if open.is_empty() {
+        return Ok(());
+    }
+    let (t, quote) = (table.tables(), table.dialect.quote);
+    table.par_blocks(
+        0..table.row_count(),
+        BLOCK_ROWS,
+        |b| {
+            let mut seen = vec![[false; 2]; open.len()];
+            let mut tmp = Vec::new();
+            for k in 0..b.len() {
+                for (s, &c) in seen.iter_mut().zip(&open) {
+                    let Some(span) = crate::scan::nth_field(t, b.row(k), c) else {
+                        continue;
+                    };
+                    match time::order_hint(field_bytes(b.row(k), span, quote, &mut tmp)) {
+                        Some(Order::Dmy) => s[0] = true,
+                        Some(Order::Mdy) => s[1] = true,
+                        _ => {}
+                    }
+                }
+            }
+            seen
+        },
+        |_, seen| {
+            for (s, &c) in seen.iter().zip(&open) {
+                let p = &mut profs[c];
+                for (found, order) in [(s[0], Order::Dmy), (s[1], Order::Mdy)] {
+                    if found {
+                        p.order_conflict |= p.order.is_some_and(|o| o != order);
+                        p.order.get_or_insert(order);
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Raw cells per column of a block (used only on the small sample).

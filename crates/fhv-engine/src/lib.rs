@@ -27,7 +27,7 @@ pub use filter::{Engine, Expr, Op, Pred, Target};
 pub use progress::{Phase, Progress};
 pub use sort::SortKey;
 pub use source::Access;
-pub use table::{OpenOptions, Rows, Table};
+pub use table::{OnDisk, OpenOptions, Rows, Table};
 pub use view::{Query, View};
 
 #[derive(Debug, thiserror::Error)]

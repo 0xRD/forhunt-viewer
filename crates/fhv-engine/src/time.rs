@@ -874,6 +874,10 @@ fn year_last(b: &[u8], f: &Fmt) -> Option<(i64, i64, bool, Hint)> {
     let y = c.num(4, 4)? as i64;
     let day = date_ticks(y, m, d)?;
     if c.done() {
+        // `6.1.7601` is a version of Windows.
+        if sep == b'.' && !(1900..=2100).contains(&y) {
+            return None;
+        }
         return Some((day, DAY, false, Hint::Numeric));
     }
     c.eat(b',');

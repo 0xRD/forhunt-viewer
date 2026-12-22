@@ -509,3 +509,60 @@ fn urls_inside_urls() {
         ],
     );
 }
+
+/// `[LEVEL] text` is not JSON: its backslashes are plain ones.
+#[test]
+fn a_bracketed_message_is_not_json() {
+    for (cell, all) in [
+        (r"[INFO] logon AzureAD\bob@evil.com", "E-mail bob@evil.com"),
+        (r"[INFO] logon AzureAD\tom@evil.com", "E-mail tom@evil.com"),
+        (r"[SMB] open \\8.8.4.4\share", "IPv4 8.8.4.4"),
+        (r"[SMB] open \\bad-site.ru\share", "Domain bad-site.ru"),
+        (r"[4] \\files.evil.com\c$\a.exe", "Domain files.evil.com"),
+    ] {
+        let found = find("Details", cell);
+        assert!(found.contains(&all.to_string()), "{cell}: {found:?}");
+        assert!(
+            !found
+                .iter()
+                .any(|x| x.ends_with(" ob@evil.com") || x.ends_with(" om@evil.com"))
+        );
+    }
+    assert!(
+        !find("Details", r"[2024-01-01] C:\data\nas-evil.com")
+            .contains(&"Domain as-evil.com".to_string())
+    );
+    // Real JSON, whole or cut short, still is.
+    has(
+        r#"{"m":"x\nevil.com\n8.8.8.8"}"#,
+        &["Domain evil.com", "IPv4 8.8.8.8"],
+    );
+    has(
+        r#"[{"m":"x\nevil.com\n8.8.8.8 and then"#,
+        &["Domain evil.com", "IPv4 8.8.8.8"],
+    );
+    has(r#"[1, "x\nevil.com"]"#, &["Domain evil.com"]);
+}
+
+#[test]
+fn hosts_after_unc_and_interface_names() {
+    has(r"\??\UNC\8.8.4.4\share\a.exe", &["IPv4 8.8.4.4"]);
+    has(
+        r"\\?\unc\files.evil.com\share\a.exe",
+        &["Domain files.evil.com"],
+    );
+    has(
+        "access-list outside_in denied tcp outside/8.8.8.8(40000) -> inside/10.0.0.5(443)",
+        &["IPv4 8.8.8.8", "IPv4 10.0.0.5"],
+    );
+}
+
+/// In a field that holds hosts, neither the case nor a suffix this build
+/// does not know hides a name.
+#[test]
+fn a_host_field_lists_odd_names() {
+    assert_eq!(find("QueryName", "wWw.eViL.CoM"), ["Domain www.evil.com"]);
+    assert_eq!(find("QueryName", "evil.autos"), ["Domain evil.autos"]);
+    assert!(find("QueryName", "setup.exe").is_empty());
+    assert!(find("Details", "System.Net").is_empty());
+}

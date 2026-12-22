@@ -324,7 +324,7 @@ impl Extractor {
         let mut json = std::mem::take(&mut self.json);
         let mut fanged = std::mem::take(&mut self.fanged);
         let mut t = text;
-        if matches!(text.as_bytes()[0], b'{' | b'[') && memchr(b'\\', text.as_bytes()).is_some() {
+        if memchr(b'\\', text.as_bytes()).is_some() && is_json(text) {
             json.clear();
             unescape(text, &mut json);
             t = &json;
@@ -612,8 +612,10 @@ impl Extractor {
                     _ => continue,
                 };
                 let h = context(&b[..l], column);
-                // `host/1.2.3.4:443` is how Java writes an address.
-                let port = b.get(r) == Some(&b':') && b.get(r + 1).is_some_and(u8::is_ascii_digit);
+                // `host/1.2.3.4:443` is how Java writes an address,
+                // `outside/1.2.3.4(443)` how a Cisco ASA does.
+                let port = matches!(b.get(r), Some(b':' | b'('))
+                    && b.get(r + 1).is_some_and(u8::is_ascii_digit);
                 if h == Hint::Version || component(b, l) && !(port && b[l - 1] == b'/') {
                     continue;
                 }
@@ -646,9 +648,7 @@ impl Extractor {
         let Some((_, suffix)) = s.rsplit_once('.') else {
             return false;
         };
-        // `System.Net`, `Microsoft.PowerShell.Security`: namespaces.
-        let caps = suffix.bytes().filter(u8::is_ascii_uppercase).count();
-        if caps != 0 && caps != suffix.len() || !name_ok(s) {
+        if !name_ok(s) {
             return false;
         }
         let before = l.checked_sub(1).map(|i| b[i]);
@@ -670,6 +670,12 @@ impl Extractor {
         } else {
             context(&b[..l], column)
         };
+        // `System.Net`, `Microsoft.PowerShell.Security`: namespaces, but
+        // `wWw.eViL.CoM` in a host field is a host.
+        let caps = suffix.bytes().filter(u8::is_ascii_uppercase).count();
+        if h != Hint::Host && caps != 0 && caps != suffix.len() {
+            return false;
+        }
         let s = self.lower(s);
         let suffix = s.rsplit('.').next().unwrap_or("");
         let labels = s.split('.').count();
@@ -679,7 +685,7 @@ impl Extractor {
             // as not known to be public. Files keep their extension.
             return tld::known(suffix)
                 || tld::internal(suffix)
-                || labels > 2 && !EXTENSIONS.contains(&suffix) && suffix.len() <= 24;
+                || !EXTENSIONS.contains(&suffix) && suffix.len() <= 24;
         }
         if tld::internal(suffix) {
             return labels > 2 || !matches!(suffix, "test" | "example" | "invalid" | "home");
@@ -831,6 +837,8 @@ fn component(b: &[u8], l: usize) -> bool {
     let prev = b[..l - run].last();
     let open = prev.is_none_or(|p| p.is_ascii_whitespace() || b"\"'=(<>[,;|".contains(p));
     match c {
+        // `\??\UNC\host\share`, `\\?\UNC\host\share`
+        b'\\' if run == 1 && l >= 5 && b[l - 5..l - 1].eq_ignore_ascii_case(b"\\UNC") => false,
         b'\\' => run < 2 || !open,
         _ => !(open || run == 2 && prev == Some(&b':')),
     }
@@ -927,6 +935,17 @@ fn hashes(t: &str, low: &mut String, emit: Emit<'_>) {
         low.push_str(&t[l..r]);
         low.make_ascii_lowercase();
         emit(kind, low);
+    }
+}
+
+/// Is the cell JSON, whole or cut short? `[INFO] AzureAD\bob` is not: its
+/// backslashes are plain ones.
+fn is_json(t: &str) -> bool {
+    let mut chars = t.chars().filter(|c| !c.is_ascii_whitespace());
+    match (chars.next(), chars.next()) {
+        (Some('{'), Some('"')) | (Some('['), Some('{' | '[' | '"')) => true,
+        (Some('['), _) => serde_json::from_str::<serde::de::IgnoredAny>(t).is_ok(),
+        _ => false,
     }
 }
 
