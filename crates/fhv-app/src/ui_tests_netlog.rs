@@ -83,6 +83,25 @@ fn open_as_does_what_it_is_told() {
     assert_eq!((t.title(), t.view.len()), ("notes.txt".into(), 2));
 }
 
+/// Sessions of 0.11 hold logs opened as text: the same table comes back,
+/// with its tags.
+#[test]
+fn a_session_of_a_log_opened_as_text_keeps_its_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("fortigate.log");
+    std::fs::write(&log, LOG).unwrap();
+    let mut h = harness(dir.path(), vec![], 800.0);
+    h.state_mut().open_as(vec![log.clone()], false);
+    wait(&mut h, |a| shown(a, 1));
+    h.state_mut().tabs[0].toggle_tag(0);
+    let session = crate::session::capture(&h.state().tabs[0]);
+    let mut h = harness(dir.path(), vec![], 800.0);
+    h.state_mut().apply_session(&session);
+    wait(&mut h, |a| shown(a, 1));
+    let t = &h.state().tabs[0];
+    assert_eq!((&t.path, t.tags.len()), (&log, 1));
+}
+
 #[test]
 fn the_start_page_names_every_vendor() {
     let dir = tempfile::tempdir().unwrap();

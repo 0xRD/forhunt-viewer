@@ -649,3 +649,340 @@ fn more_variants() {
     let ios = "<189>50: sw1: Nov  5 2026 14:22:50.200 UTC: %SEC_LOGIN-5-LOGIN_SUCCESS: Login Success [user: admin] [Source: 192.0.2.17]";
     assert_eq!(detect(ios), None);
 }
+
+/// Bugs found by the review of 0.9.0.
+#[test]
+fn reviewed_lines() {
+    use F::*;
+    // No ASCII message number: this one made the parser panic.
+    check(
+        "2024-03-01 08:00:01 - ive - [203.0.113.9] x(y)[z] - aaéaaaa: (Users)[] - Login failed using auth server AD.",
+        Product::Ivanti,
+        &[(Outcome, "failure"), (SrcIp, "203.0.113.9")],
+    );
+    // Meraki since MX 18.101, and its detections.
+    let meraki = |l: &str, want: &[(F, &str)]| {
+        let l = format!("<134>1 1563249630.774247467 MX84 {l}");
+        check(&l, Product::Meraki, want);
+    };
+    let ends = "src=192.0.2.10 dst=198.51.100.7 protocol=tcp sport=51000 dport=443";
+    meraki(
+        &format!("firewall {ends} pattern=\"allow all\""),
+        &[(Outcome, "allowed"), (Rule, "allow all")],
+    );
+    meraki(
+        &format!("vpn_firewall {ends} pattern=\"deny (dst 9.9.9.9/32) && (src 10.0.0.1/32)\""),
+        &[(Outcome, "blocked"), (DstPort, "443")],
+    );
+    meraki(&format!("flows {ends} pattern: 1 all"), &[(Outcome, "")]);
+    meraki(
+        &format!("ids-alerts signature=1:2:3 {ends} decision=blocked"),
+        &[(Outcome, "blocked"), (Category, "threat")],
+    );
+    meraki(
+        "security_event security_filtering_file_scanned url=http://a.example/x src=192.0.2.10:53150 dst=198.51.100.7:80 disposition=malicious action=block",
+        &[(Outcome, "blocked"), (DstPort, "80")],
+    );
+    // Sophos UTM logins.
+    for (id, name, out) in [
+        ("3004", "Authentication successful", "success"),
+        ("3005", "Authentication failed", "failure"),
+        ("9", "Authentication failed", "failure"),
+    ] {
+        let l = format!(
+            r#"2015:06:23-13:03:21 vpn aua[1234]: id="{id}" severity="warn" sys="System" sub="auth" name="{name}" srcip="203.0.113.9" user="admin" caller="webadmin" reason="DENIED""#
+        );
+        let r = check(&l, Product::SophosUtm, &[(Outcome, out), (Threat, "")]);
+        assert_eq!(extra(&r, "reason"), "DENIED");
+    }
+    // Structured data before an OPNsense message.
+    let sd = r#"<37>1 2024-03-01T08:00:00+01:00 opn.lan"#;
+    check(
+        &format!(
+            r#"{sd} openvpn 85 - [meta sequenceId="1"] 203.0.113.9:4000 [bob] Peer Connection Initiated with [AF_INET]203.0.113.9:4000"#
+        ),
+        Product::OpenVpn,
+        &[(User, "bob"), (SrcIp, "203.0.113.9"), (Outcome, "success")],
+    );
+    check(
+        &format!(
+            r#"{sd} filterlog 85 - [meta sequenceId="1" x="a]b\"]"] 5,,,1000000103,igb0,match,block,in,4,0x0,,54,4321,0,DF,6,tcp,60,203.0.113.99,192.0.2.20,40000,22,0,S,1,,64240,,mss"#
+        ),
+        Product::PfSense,
+        PROBE,
+    );
+    // An ICMP error quotes another packet.
+    check(
+        "Mar  2 10:15:30 gw kernel: [UFW BLOCK] IN=eth0 OUT= SRC=203.0.113.9 DST=192.0.2.1 LEN=88 PROTO=ICMP TYPE=3 CODE=3 [SRC=192.0.2.1 DST=203.0.113.9 LEN=60 PROTO=UDP SPT=4000 DPT=53 ]",
+        Product::Netfilter,
+        &[(SrcIp, "203.0.113.9"), (SrcPort, ""), (DstPort, "")],
+    );
+    check(
+        "<134>Mar  2 10:15:30 sw CEF:0|SonicWall|NSa|6.5|537|Connection Closed|4|cat=1024 src=192.0.2.10 spt=51000 dst=198.51.100.7 dpt=443 proto=tcp/https",
+        Product::SonicWall,
+        WEB,
+    );
+}
+
+#[test]
+fn reviewed_fortigate() {
+    use F::*;
+    let head = r#"date=2023-05-01 time=10:00:00 devname="FG" devid="FGT60" logid="0000000013" type="traffic" subtype="forward" vd="root" srcip=10.1.1.1 srcport=5000 dstip=192.0.2.8 dstport=443"#;
+    for (tail, out) in [
+        ("status=deny", "blocked"),
+        ("status=accept", "allowed"),
+        (r#"action="close" utmaction="block""#, "blocked"),
+        (r#"action="close" utmaction="allow""#, "allowed"),
+    ] {
+        check(
+            &format!("{head} {tail}"),
+            Product::FortiGate,
+            &[(Outcome, out)],
+        );
+    }
+    // What a user typed adds no field.
+    check(
+        r#"date=2023-05-01 time=10:00:00 devname="FG" devid="FGT60" logid="0100032002" type="event" subtype="system" vd="root" user="admin\" srcip=1.2.3.4 x=\"" ui="https(203.0.113.9)" srcip=203.0.113.9 action="login" status="failed""#,
+        Product::FortiGate,
+        &[
+            (User, r#"admin" srcip=1.2.3.4 x=""#),
+            (SrcIp, "203.0.113.9"),
+            (Outcome, "failure"),
+        ],
+    );
+}
+
+#[test]
+fn reviewed_cisco() {
+    use F::*;
+    let asa = |m: &str, want: &[(F, &str)]| {
+        check(
+            &format!("Mar  1 2024 08:00:00 fw1 : %ASA-{m}"),
+            Product::CiscoAsa,
+            want,
+        )
+    };
+    asa(
+        "4-401004: Shunned packet: 203.0.113.9 ==> 192.0.2.1 on interface outside",
+        &[
+            (SrcIp, "203.0.113.9"),
+            (DstIp, "192.0.2.1"),
+            (SrcZone, "outside"),
+            (Outcome, "blocked"),
+        ],
+    );
+    asa(
+        "4-733102: Threat-detection adds host 203.0.113.9 to shun list",
+        &[(SrcIp, "203.0.113.9")],
+    );
+    asa(
+        "4-338002: Dynamic Filter permitted black listed TCP traffic from inside:10.1.1.5/4000 (192.0.2.1/4000) to outside:203.0.113.9/80 (203.0.113.9/80), destination 203.0.113.9 resolved from dynamic list: evil.com",
+        &[(Outcome, "allowed"), (SrcIp, "10.1.1.5")],
+    );
+    asa(
+        "3-713167: Group = G, Username = bob, IP = 203.0.113.9, Remote peer has failed user authentication - check configured username and password",
+        &[(Outcome, "failure"), (User, "bob")],
+    );
+    // The closing line of an ICMP exchange names no direction.
+    let icmp = "ICMP connection for faddr 8.8.8.8/0 gaddr 192.0.2.1/1 laddr 10.1.1.5/1";
+    let r = asa(&format!("6-302021: Teardown {icmp}"), &[]);
+    assert!(matches!(r.conn, Some(Conn::Teardown(_))));
+    let r = asa(
+        &format!("6-302020: Built outbound {icmp} type 8 code 0"),
+        &[(SrcIp, "10.1.1.5")],
+    );
+    assert_eq!(r.conn, None);
+}
+
+#[test]
+fn reviewed_paloalto() {
+    use F::*;
+    let pan = |kind: &str, rest: &str, want: &[(F, &str)]| {
+        check(
+            &format!("1,2021/08/10 12:00:00,0072,{kind},2561,2021/08/10 12:00:01,{rest}"),
+            Product::PanOs,
+            want,
+        )
+    };
+    // Configuration changes with and without the two columns of the change.
+    let r = pan(
+        "CONFIG,0",
+        "10.0.0.1,,set,admin,Web,Succeeded, config shared log-settings,1234,0x0,0,0,0,0,vsys1,PA-VM",
+        &[(Computer, "PA-VM"), (Outcome, "success"), (User, "admin")],
+    );
+    assert_eq!(extra(&r, "seqno"), "1234");
+    let r = pan(
+        "CONFIG,0",
+        "10.0.0.1,,set,admin,Web,Unauthorized,path,old,new,1234,0x0,0,0,0,0,vsys1,PA-VM",
+        &[(Computer, "PA-VM"), (Outcome, "failure")],
+    );
+    assert_eq!(extra(&r, "after_change"), "new");
+    for (event, msg, user, out, ip) in [
+        (
+            "general",
+            "User admin logged in via Web from 203.0.113.9 using https",
+            "admin",
+            "success",
+            "203.0.113.9",
+        ),
+        (
+            "globalprotectportal-auth-fail",
+            "GlobalProtect portal user authentication failed. Login from: 203.0.113.9, User name: alice, Reason: Authentication failed",
+            "alice",
+            "failure",
+            "203.0.113.9",
+        ),
+        (
+            "auth-success",
+            "authenticated for user 'bob'.   From: 203.0.113.9.",
+            "bob",
+            "success",
+            "203.0.113.9",
+        ),
+    ] {
+        pan(
+            "SYSTEM,general",
+            &format!(",{event},,0,0,general,informational,\"{msg}\",12,0x0"),
+            &[(User, user), (Outcome, out), (SrcIp, ip)],
+        );
+    }
+    // A file name is no time.
+    let r = pan(
+        "THREAT,file",
+        "10.0.0.1,192.0.2.1,,,r,,,ssl,v,a,b,i,o,l,,1,1,1,2,0,0,0x0,tcp,alert,2031-01-01T00:00:00+00:00,x",
+        &[],
+    );
+    assert_eq!(iso(&r), "2021-08-10 12:00:01");
+}
+
+/// Text inside a value cannot pass for the line of another firewall.
+#[test]
+fn no_forged_vendor() {
+    let asa = "%ASA-6-302013: Built inbound TCP connection 1 for a:1.1.1.1/1 (1.1.1.1/1) to b:2.2.2.2/2 (2.2.2.2/2)";
+    let cef = "CEF:0|Acme|Shield|1|7|x|5|src=1.1.1.1 dst=2.2.2.2 act=allowed";
+    let leef = "LEEF:1.0|Acme|S|1|7|src=1.1.1.1\tdst=2.2.2.2\taction=allowed";
+    for t in [asa, cef, leef] {
+        for l in [
+            FORTI_VPN.replace("bob", t),
+            SOPHOS.replace("user_name=\"", &format!("user_name=\"{t}")),
+            PAN_TRAFFIC.replace("Allow web", t),
+            NETSCALER.replace("Mozilla/5.0", t),
+        ] {
+            let r = parse(&l).unwrap_or_else(|| panic!("{l}"));
+            assert!(
+                !matches!(r.product, Product::Other | Product::CiscoAsa),
+                "{l}"
+            );
+            assert_ne!(r.get(F::SrcIp), "1.1.1.1", "{l}");
+        }
+        // Behind any header it is the device's own.
+        for h in [
+            "",
+            "fw01: ",
+            "<134>Mar  2 10:15:30 relay Mar  2 2026 10:15:30 fw01 : ",
+            r#"<134>1 2026-03-02T10:15:30Z fw01 - - - [meta a="b c=d"] "#,
+        ] {
+            let r = parse(&format!("{h}{t}")).unwrap_or_else(|| panic!("{h}{t}"));
+            assert!(matches!(r.product, Product::Other | Product::CiscoAsa));
+        }
+    }
+}
+
+/// Programs that share a phrase with OpenVPN or Ivanti.
+#[test]
+fn other_programs_are_not_vpns() {
+    for l in [
+        "2024-03-01 08:00:00 INFO TLS: handshake done",
+        "2024-03-01 08:00:00 app PUSH: queued 3 messages",
+        "2024-03-01 08:00:00 worker VERIFY OK",
+        "2024-03-01 08:00:00 Inactivity timeout, closing",
+        "2024-03-01 08:00:00 - [10.0.0.1] login(user)[main] - done",
+    ] {
+        assert!(parse(l).is_none(), "{l}");
+    }
+    for l in [
+        "2024-03-01 08:00:00 bob/203.0.113.9:4000 TLS Error: something",
+        "2024-03-01 08:00:00 203.0.113.9:4000 VERIFY OK: depth=0, CN=bob",
+        "2024-03-01 08:00:00 OpenVPN 2.6.8 x86_64-pc-linux-gnu [SSL (OpenSSL)]",
+        "2024-03-01 08:00:00 TLS Error: TLS handshake failed",
+    ] {
+        assert_eq!(parse(l).map(|r| r.product), Some(Product::OpenVpn), "{l}");
+    }
+}
+
+/// Lines cut, joined and filled with what formats are made of.
+#[test]
+fn survives_splices() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 32) as usize % n
+    };
+    const BITS: &[&str] = &[
+        "é",
+        "日",
+        "\u{2028}",
+        "\"",
+        "'",
+        "=",
+        "|",
+        "\\",
+        ": ",
+        " - ",
+        "[",
+        "]",
+        "(",
+        ")",
+        "::",
+        "CEF:0|",
+        "LEEF:2.0|x|x|x|x|é|",
+        "%ASA-6-302013: ",
+        "#011",
+        "99999999999999999999",
+        "2024-02-30 25:61:61",
+        "aaéaaaa: ",
+        "\u{1f}",
+        "\t",
+    ];
+    for _ in 0..20_000 {
+        let mut c: Vec<char> = ALL[next(ALL.len())].chars().collect();
+        for _ in 0..1 + next(6) {
+            let at = next(c.len() + 1);
+            match next(4) {
+                0 => c.truncate(at.max(1)),
+                1 => {
+                    let o: Vec<char> = ALL[next(ALL.len())].chars().collect();
+                    c.truncate(at);
+                    c.extend(&o[next(o.len())..]);
+                }
+                _ => {
+                    c.splice(at..at, BITS[next(BITS.len())].chars());
+                }
+            }
+        }
+        let s: String = c.into_iter().collect();
+        let _ = parse(&s);
+    }
+}
+
+/// Time grows with the line, not with its square.
+#[test]
+fn long_lines_stay_quick() {
+    let start = std::time::Instant::now();
+    for (head, bit) in [
+        (FORTI_TRAFFIC, "a=\"b\" ! "),
+        (FORTI_TRAFFIC, "a=\"b c"),
+        ("CEF:0|v|p|1|1|n|1|", "aLabel=1 b=2 "),
+        (SONIC, "a=\"b\" ! "),
+    ] {
+        let l = format!("{head} {}", bit.repeat(200_000 / bit.len()));
+        assert!(parse(&l).is_some());
+    }
+    let many: String = (0..10_000)
+        .map(|i| format!("k{i}=1 k{i}Label=x "))
+        .collect();
+    assert!(parse(&format!("CEF:0|v|p|1|1|n|1|{many}")).is_some());
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}

@@ -167,12 +167,14 @@ fn run_evidence(
     if logs.is_empty() || job.2.load(Ordering::Relaxed) {
         return first.map(|c| vec![c]);
     }
-    let mut out = match first {
-        Ok(c) => vec![c],
-        Err(e) if e == NOTHING => Vec::new(),
-        Err(e) => return Err(e),
+    // Evidence forhunt could not read must not hide the logs.
+    let (mut out, failed) = match first {
+        Ok(c) => (vec![c], None),
+        Err(e) => (Vec::new(), (e != NOTHING).then_some(e)),
     };
-    out.push(run_netlog(&logs, cache, label, job)?);
+    let mut c = run_netlog(&logs, cache, label, job)?;
+    c.warnings.extend(failed);
+    out.push(c);
     Ok(out)
 }
 

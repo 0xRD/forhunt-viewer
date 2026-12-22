@@ -72,7 +72,10 @@ pub fn parse(p: Product, line: &str, h: &Header) -> Option<Record> {
     } else {
         line
     };
-    let mut kv = text::pairs(line);
+    let mut kv = match p {
+        Product::FortiGate => text::escaped_pairs(line),
+        _ => text::pairs(line),
+    };
     match p {
         Product::FortiGate => fortigate(&mut r, &mut kv),
         Product::SonicWall => sonicwall(&mut r, &mut kv),
@@ -196,7 +199,19 @@ pub fn forti_fields(r: &mut Record, kv: &mut Pairs) {
         "success" | "failed" | "failure" => outcome(&result),
         _ if action.ends_with("-fail") || action == "negotiate_error" => "failure",
         _ if action == "tunnel-up" => "success",
-        _ => outcome(&action),
+        // Traffic let through whose content a security profile stopped.
+        _ if matches!(
+            peek(kv, "utmaction"),
+            "block" | "blocked" | "reset" | "dropped"
+        ) =>
+        {
+            "blocked"
+        }
+        // FortiOS 5.0 and before: `status=deny`, no action.
+        _ => match outcome(&action) {
+            "" => outcome(&result),
+            o => o,
+        },
     };
     r.or(F::Outcome, out);
 }
@@ -444,7 +459,12 @@ const UTM: &[(F, &[&str])] = &[
 fn sophos_utm(r: &mut Record, kv: &mut Pairs, h: &Header) {
     let (sys, sub) = (peek(kv, "sys").to_string(), peek(kv, "sub").to_string());
     r.set(F::LogType, &format!("{sys}/{sub}"));
+    // Of a login: why it failed, no threat.
+    let reason = (sub == "auth").then(|| take(kv, "reason")).flatten();
     r.map(kv, UTM);
+    if let Some(v) = reason {
+        r.more("reason", &v);
+    }
     let cat = match (&*sys, &*sub) {
         (_, "packetfilter") => "traffic",
         (_, "vpn") => "vpn",
@@ -457,6 +477,18 @@ fn sophos_utm(r: &mut Record, kv: &mut Pairs, h: &Header) {
     r.more("process", h.prog);
     if r.get(F::Message).contains("Connection started") {
         r.or(F::Outcome, "success");
+    }
+    if sub == "auth" {
+        // By number, or as the name says.
+        let name = r.get(F::Message).to_ascii_lowercase();
+        let out = match r.get(F::MsgId) {
+            "3004" => "success",
+            "3005" => "failure",
+            _ if name.contains("fail") => "failure",
+            _ if name.contains("success") => "success",
+            _ => "",
+        };
+        r.or(F::Outcome, out);
     }
 }
 
@@ -604,9 +636,7 @@ pub fn ivanti(line: &str, h: &Header) -> Option<Record> {
     // `AUT24414: text`: the message number.
     let msg = r.get(F::Message).to_string();
     if let Some((id, rest)) = msg.split_once(": ")
-        && id.len() == 8
-        && id[..3].bytes().all(|b| b.is_ascii_uppercase())
-        && id[3..].bytes().all(|b| b.is_ascii_digit())
+        && is_msg_id(id)
     {
         r.set(F::MsgId, id);
         r.set(F::Message, rest);
@@ -632,7 +662,20 @@ pub fn ivanti(line: &str, h: &Header) -> Option<Record> {
     Some(r)
 }
 
+/// `AUT24414`
+fn is_msg_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 8
+        && b[..3].iter().all(u8::is_ascii_uppercase)
+        && b[3..].iter().all(u8::is_ascii_digit)
+}
+
 pub fn is_pulse(line: &str) -> bool {
-    line.contains(")[") && PULSE.is_match(line)
+    // Other programs write `- [address] name(x)[y] - text` too: the node or
+    // the message number tells.
+    line.contains(")[")
+        && PULSE.captures(line).is_some_and(|c| {
+            c.get(1).is_some() || c[6].split_once(": ").is_some_and(|(id, _)| is_msg_id(id))
+        })
         || line.contains("PulseSecure: ") && PULSE_TABLE.is_match(line)
 }

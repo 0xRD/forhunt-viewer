@@ -111,7 +111,10 @@ fn detect_mark_filter_and_explain() {
     let file = forhunt_csv(dir.path());
     let mut h = harness_with(dir.path(), &file, settings_with(&rules));
     wait(&mut h, "index and rules", |a| {
-        a.tabs[0].ready() && a.tabs[0].job.is_none() && a.sigma.ready().is_some()
+        a.tabs[0].ready()
+            && a.tabs[0].job.is_none()
+            && !a.tabs[0].view.is_empty()
+            && a.sigma.ready().is_some()
     });
     assert_eq!(h.state().sigma.ready().unwrap().0.len(), 3);
     // Run from the toolbar.
@@ -194,7 +197,10 @@ fn any_csv_columns_are_fields_and_settings_reload() {
     std::fs::write(&file, s).unwrap();
     let mut h = harness_with(dir.path(), &file, settings_with(&rules));
     wait(&mut h, "ready", |a| {
-        a.tabs[0].ready() && a.tabs[0].job.is_none() && a.sigma.ready().is_some()
+        a.tabs[0].ready()
+            && a.tabs[0].job.is_none()
+            && !a.tabs[0].view.is_empty()
+            && a.sigma.ready().is_some()
     });
     h.state_mut().run_sigma();
     wait(&mut h, "detection", |a| {
@@ -278,7 +284,10 @@ fn logsource_profiles_and_correlations() {
     s.sigma.sets.clear();
     let mut h = harness_with(dir.path(), &file, s);
     wait(&mut h, "ready", |a| {
-        a.tabs[0].ready() && a.tabs[0].job.is_none() && a.sigma.ready().is_some()
+        a.tabs[0].ready()
+            && a.tabs[0].job.is_none()
+            && !a.tabs[0].view.is_empty()
+            && a.sigma.ready().is_some()
     });
     h.state_mut().run_sigma();
     wait(&mut h, "detection", |a| {
@@ -435,7 +444,10 @@ fn correlations_need_a_time_column() {
     std::fs::write(&file, s).unwrap();
     let mut h = harness_with(dir.path(), &file, settings_with(&rules));
     wait(&mut h, "ready", |a| {
-        a.tabs[0].ready() && a.tabs[0].job.is_none() && a.sigma.ready().is_some()
+        a.tabs[0].ready()
+            && a.tabs[0].job.is_none()
+            && !a.tabs[0].view.is_empty()
+            && a.sigma.ready().is_some()
     });
     h.state_mut().run_sigma();
     wait(&mut h, "detection", |a| {
@@ -459,7 +471,10 @@ fn detection_survives_table_cancel_and_rerun_keeps_focus() {
     let file = forhunt_csv(dir.path());
     let mut h = harness_with(dir.path(), &file, settings_with(&rules));
     wait(&mut h, "ready", |a| {
-        a.tabs[0].ready() && a.tabs[0].job.is_none() && a.sigma.ready().is_some()
+        a.tabs[0].ready()
+            && a.tabs[0].job.is_none()
+            && !a.tabs[0].view.is_empty()
+            && a.sigma.ready().is_some()
     });
     // The table's own cancel flag is raised (a superseded filter job).
     h.state().tabs[0].table.progress.cancel();
@@ -499,7 +514,10 @@ fn sigma_columns_show_filter_and_copy() {
     let file = forhunt_csv(dir.path());
     let mut h = harness_with(dir.path(), &file, settings_with(&rules));
     wait(&mut h, "index and rules", |a| {
-        a.tabs[0].ready() && a.tabs[0].job.is_none() && a.sigma.ready().is_some()
+        a.tabs[0].ready()
+            && a.tabs[0].job.is_none()
+            && !a.tabs[0].view.is_empty()
+            && a.sigma.ready().is_some()
     });
     let before = h.state().tabs[0].display_count();
     assert!(h.query_by_label("filter Sigma rules").is_none());
@@ -562,7 +580,10 @@ fn sigma_columns_in_search_and_sort() {
     let file = forhunt_csv(dir.path());
     let mut h = harness_with(dir.path(), &file, settings_with(&rules));
     wait(&mut h, "index and rules", |a| {
-        a.tabs[0].ready() && a.tabs[0].job.is_none() && a.sigma.ready().is_some()
+        a.tabs[0].ready()
+            && a.tabs[0].job.is_none()
+            && !a.tabs[0].view.is_empty()
+            && a.sigma.ready().is_some()
     });
     let before = h.state().tabs[0].display_count();
     // Searched before detection: no row holds "network logon".
@@ -675,7 +696,10 @@ fn around_a_detection_and_back() {
     let file = forhunt_csv(dir.path());
     let mut h = harness_with(dir.path(), &file, settings_with(&rules));
     wait(&mut h, "index and rules", |a| {
-        a.tabs[0].ready() && a.tabs[0].job.is_none() && a.sigma.ready().is_some()
+        a.tabs[0].ready()
+            && a.tabs[0].job.is_none()
+            && !a.tabs[0].view.is_empty()
+            && a.sigma.ready().is_some()
     });
     h.state_mut().run_sigma();
     let detected = |a: &App| a.tabs[0].sigma.result.is_some() && !a.tabs[0].sigma.running();

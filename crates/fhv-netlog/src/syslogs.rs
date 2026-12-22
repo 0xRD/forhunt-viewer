@@ -312,6 +312,10 @@ pub fn cef(p: Product, line: &str, h: &Header) -> Option<Record> {
     }
     kvlogs::sonic_proto(&mut r);
     r.or(F::Message, &e.name);
+    // SonicWall: connection opened, closed.
+    if p == Product::SonicWall && matches!(&*e.id, "98" | "537") {
+        r.or(F::Outcome, "allowed");
+    }
     let words = format!("{} {} {}", e.name, e.id, r.get(F::Message)).to_ascii_lowercase();
     let login = ["login", "authentication", "logged in"]
         .iter()
