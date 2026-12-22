@@ -1020,13 +1020,15 @@ mod tests {
     #[test]
     fn other_files_are_not_logs() {
         let d = tempfile::tempdir().unwrap();
+        let binary = b"%ASA-4-106023: Deny\n\0\x01".repeat(4);
         for (n, b) in [
             (
                 "a.csv",
                 &b"Time,Message\n2026-03-02,%ASA-4-106023: Deny tcp\n"[..],
             ),
             ("b.txt", b"hello\nworld\n"),
-            ("c.bin", b"\0\0%ASA-4-106023: Deny\n"),
+            // Text here and there in a binary file.
+            ("c.bin", &binary),
             ("d.gz", b"not gzip"),
             ("e", b""),
         ] {
