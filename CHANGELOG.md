@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.1 (2026-12-22)
 
 Fixes from a review of the whole application. Logs and JSON files are read again
 the first time they are opened, and indexes are rebuilt.
