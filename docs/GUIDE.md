@@ -382,19 +382,22 @@ for the firewall logs found in it.
   `Protocol`, `Application`, `User`, `Rule`, zones, bytes, `Duration`, `Url`,
   `Threat` and `Message`. Failed VPN logins of any vendor:
   `Category in (vpn, auth) AND Outcome = failure`.
-- **Nothing is lost.** The vendor's other fields are in `Fields` (JSON), the
-  line itself in `Raw`, with its `File` and `Line`. Lines no parser knows are
+- **Nothing is lost.** The vendor's other fields are in `Fields` (JSON; for a
+  few Palo Alto and pfSense line types only the main ones), the whole
+  line in `Raw`, with its `File` and `Line`. Lines no parser knows are
   rows too, with an empty `Product`; only blank lines and `#` headers are not.
 - **Times** are UTC when the line gives its time zone. When it does not, the
   time is the device's own clock and `TimeNote` says `no time zone`: do not
-  compare it with UTC events before correcting it. A time without a year
+  compare it with UTC events before correcting it. The display time zone
+  moves these times too, as if they were UTC. A time without a year
   (`Mar  2 10:15:30`) takes the latest year that does not put it after the
   date of the file, and `TimeNote` says so: a file copied years later, without
   its date, gets the wrong year.
 - **Source and destination.** `SrcIp` opened the connection. Cisco ASA writes
   its addresses in another order for outbound connections: they are turned,
-  also on the closing lines when the opening one is in the log (`Fields` says
-  when it is not). For VPN events `SrcIp` is the remote end, and `BytesSent`
+  also on the closing lines when the opening one is in the log. When it is
+  not, and on the closing lines of pings, `Fields` has a `Direction` that says
+  who started it is not known. For VPN events `SrcIp` is the remote end, and `BytesSent`
   is what it sent.
 - **File > Open as** forces a file to be read as a firewall log, or as plain
   text.

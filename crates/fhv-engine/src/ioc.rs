@@ -251,6 +251,8 @@ pub fn hint(name: &str) -> Hint {
 
 /// Longest URL listed; of a longer one only the host is.
 const MAX_URL: usize = 4096;
+/// URLs read inside another one.
+const NESTED: usize = 16;
 
 /// Programs of Windows called `something.com`.
 const COM_PROGRAMS: [&str; 13] = [
@@ -367,8 +369,17 @@ impl Extractor {
     fn find_urls(&mut self, t: &str, emit: Emit<'_>) {
         let b = t.as_bytes();
         let mut from = 0;
+        // URLs inside another one (`?next=http://...`), up to `NESTED`: a
+        // value made of `ws://ws://...` would be read again from each.
+        let (mut outer, mut nested) = (0, 0);
         while let Some(p) = memmem::find(&b[from..], b"://").map(|p| p + from) {
             from = p + 3;
+            if p < outer {
+                nested += 1;
+                if nested > NESTED {
+                    continue;
+                }
+            }
             let mut s = p;
             while s > 0 && b[s - 1].is_ascii_alphabetic() && p - s < 8 {
                 s -= 1;
@@ -401,7 +412,8 @@ impl Extractor {
             let mut end = rest
                 .char_indices()
                 .find(|&(i, c)| {
-                    c.is_ascii_control()
+                    i > MAX_URL
+                        || c.is_ascii_control()
                         || " \"'<>|\\^`{}".contains(c)
                         || !c.is_ascii() && !c.is_alphanumeric()
                         || matches!(c, ',' | ';')
@@ -410,8 +422,14 @@ impl Extractor {
                                 .is_some_and(|n| n.eq_ignore_ascii_case("http"))
                 })
                 .map_or(rest.len(), |x| x.0);
+            if p >= outer {
+                (outer, nested) = (p + 3 + end, 0);
+            }
             // Punctuation of the sentence around it, and a bracket it does
             // not open.
+            let count = |c| rest[..end].matches(c).count();
+            let (opened, mut closed) = (count('['), count(']'));
+            let paren = rest[..end].contains('(');
             loop {
                 let u = &rest[..end];
                 let Some(c) = u.chars().next_back() else {
@@ -419,8 +437,11 @@ impl Extractor {
                 };
                 let cut = match c {
                     '.' | ',' | ';' | ':' | '!' | '?' | '*' => true,
-                    ')' => !u.contains('('),
-                    ']' => u.matches('[').count() < u.matches(']').count(),
+                    ')' => !paren,
+                    ']' if opened < closed => {
+                        closed -= 1;
+                        true
+                    }
                     _ => false,
                 };
                 if !cut {
@@ -444,7 +465,8 @@ impl Extractor {
                 || port.strip_prefix(':').is_some_and(|p| {
                     p.is_empty() || p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit())
                 });
-            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            let host = host.trim_end_matches('.').to_lowercase();
+            let host = puny_host(&host).unwrap_or(host);
             let ip: Option<IpAddr> = match v6 {
                 Some(_) => host.parse::<Ipv6Addr>().ok().map(IpAddr::V6),
                 None => host.parse::<Ipv4Addr>().ok().map(IpAddr::V4),
@@ -686,6 +708,88 @@ const EXTENSIONS: [&str; 16] = [
     "exe", "dll", "sys", "log", "txt", "json", "xml", "html", "php", "aspx", "js", "css", "png",
     "ini", "config", "tmp",
 ];
+
+/// `пример.рф` as the DNS has it, `xn--e1afmkfd.xn--p1ai`: how lists and
+/// lookups name it. `None` when the host is ASCII.
+fn puny_host(host: &str) -> Option<String> {
+    if host.is_ascii() || host.len() > 253 {
+        return None;
+    }
+    let labels: Vec<String> = host
+        .split(['.', '\u{3002}'])
+        .map(|l| {
+            if l.is_ascii() {
+                l.to_string()
+            } else {
+                format!("xn--{}", punycode(l))
+            }
+        })
+        .collect();
+    Some(labels.join("."))
+}
+
+/// RFC 3492, for one label.
+fn punycode(label: &str) -> String {
+    let chars: Vec<u32> = label.chars().map(u32::from).collect();
+    let mut out: String = label.chars().filter(char::is_ascii).collect();
+    let basic = out.len();
+    if basic > 0 {
+        out.push('-');
+    }
+    let digit = |d: u32| {
+        char::from(if d < 26 {
+            b'a' + d as u8
+        } else {
+            b'0' + (d - 26) as u8
+        })
+    };
+    let (mut n, mut delta, mut bias, mut done) = (128, 0u32, 72, basic);
+    while done < chars.len() {
+        let Some(m) = chars.iter().copied().filter(|c| *c >= n).min() else {
+            break;
+        };
+        // A label is at most 253 bytes: no overflow.
+        delta += (m - n) * (done as u32 + 1);
+        n = m;
+        for &c in &chars {
+            if c < n {
+                delta += 1;
+            }
+            if c != n {
+                continue;
+            }
+            let (mut q, mut k) = (delta, 36);
+            loop {
+                let t = k.max(bias + 1).min(bias + 26) - bias;
+                if q < t {
+                    break;
+                }
+                out.push(digit(t + (q - t) % (36 - t)));
+                q = (q - t) / (36 - t);
+                k += 36;
+            }
+            out.push(digit(q));
+            // Adapt the bias.
+            let mut d = if done == basic {
+                delta / 700
+            } else {
+                delta / 2
+            };
+            d += d / (done as u32 + 1);
+            let mut k = 0;
+            while d > 455 {
+                d /= 35;
+                k += 36;
+            }
+            bias = k + 36 * d / (d + 38);
+            delta = 0;
+            done += 1;
+        }
+        delta += 1;
+        n += 1;
+    }
+    out
+}
 
 fn single(host: &str) -> bool {
     !host.is_empty()

@@ -141,6 +141,24 @@ const CONFIG: &[&str] = &[
     "vsys_name",
     "device_name",
 ];
+/// Without the two columns of the change itself: the default format.
+const CONFIG_SHORT: &[&str] = &[
+    "src",
+    "vsys",
+    "cmd",
+    "admin",
+    "client",
+    "result",
+    "path",
+    "seqno",
+    "actionflags",
+    "",
+    "",
+    "",
+    "",
+    "vsys_name",
+    "device_name",
+];
 const GLOBALPROTECT: &[&str] = &[
     "vsys",
     "eventid",
@@ -286,25 +304,31 @@ pub fn parse(line: &str, h: &Header) -> Option<Record> {
     let kind = g(3);
     let sub = g(4);
     r.set(F::LogType, &format!("{kind}/{sub}"));
-    // The device's clock, not the relay's; with its zone in PAN-OS 10+.
+    // The device's clock, not the relay's; with its zone in PAN-OS 10+. A
+    // file name or a URL can look like a time: the real one is close to the
+    // time the log was generated.
+    let generated = time::iso(g(6)).or_else(|| time::iso(g(1))).map(|(s, _)| s);
     let precise = v
         .iter()
         .skip(8)
         .rev()
         .filter(|f| f.len() >= 25 && f.as_bytes()[10] == b'T' && !f.starts_with("1970"))
-        .find_map(|f| time::iso(f).filter(|(s, _)| s.offset.is_some()));
-    r.stamp = precise
-        .or_else(|| time::iso(g(6)))
-        .or_else(|| time::iso(g(1)))
-        .map(|(s, _)| s)
-        .or(r.stamp);
+        .filter_map(|f| time::iso(f).map(|(s, _)| s))
+        .find(|s| {
+            s.offset.is_some() && generated.is_none_or(|g| (s.secs - g.secs).abs() <= 86_400)
+        });
+    r.stamp = precise.or(generated).or(r.stamp);
 
     let (session, names): (bool, &[&str]) = match kind {
         "TRAFFIC" => (true, TRAFFIC),
         "THREAT" | "URL" | "DATA" | "WILDFIRE" => (true, THREAT),
         "DECRYPTION" | "GTP" | "SCTP" | "START" | "END" | "TUNNEL" => (true, &[]),
         "SYSTEM" => (false, SYSTEM),
-        "CONFIG" => (false, CONFIG),
+        "CONFIG" => {
+            let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            let short = number(g(14)) && g(15).starts_with("0x") && !g(17).starts_with("0x");
+            (false, if short { CONFIG_SHORT } else { CONFIG })
+        }
         "GLOBALPROTECT" => (false, GLOBALPROTECT),
         "USERID" => (false, USERID),
         "HIPMATCH" | "HIP-MATCH" => (false, HIPMATCH),
@@ -368,7 +392,13 @@ pub fn parse(line: &str, h: &Header) -> Option<Record> {
         }
         "CONFIG" | "AUDIT" | "audit" => {
             if let Some(res) = crate::take(&mut kv, "result") {
-                r.set(F::Outcome, crate::outcome(&res));
+                let refused = res.trim().eq_ignore_ascii_case("unauthorized");
+                let out = if refused {
+                    "failure"
+                } else {
+                    crate::outcome(&res)
+                };
+                r.set(F::Outcome, out);
                 kv.push(("result", res));
             }
             if let Some(p) = crate::take(&mut kv, "path") {
@@ -404,8 +434,13 @@ pub fn parse(line: &str, h: &Header) -> Option<Record> {
 }
 
 static USER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\buser(?:name)?:? (?:'([^']+)'|<([^>]+)>)|\buser name: ([^,]+)|\buser:? ?(\S+?) (?:logged|failed)|\bUser:(\S+?)\.?(?:\s|$)|(?:authentication|authenticated) for user ([^\s']+?)[.,]?(?:\s|$)").unwrap()
+    Regex::new(r"(?i)\buser(?:name)?:? (?:'([^']+)'|<([^>]+)>)|\buser:? ?(\S+?) (?:logged|failed)|\bUser:(\S+?)\.?(?:\s|$)|(?:authentication|authenticated) for user ([^\s']+?)[.,]?(?:\s|$)").unwrap()
 });
+static USER_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\buser name: ([^,]+)").unwrap());
+/// Administrators, in the general events of the device.
+static ADMIN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^user \S+ logged (in|out) (?:via|from)\b").unwrap());
 static FROM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:from|login from|source|initiated by):? ([0-9a-f.:]+[0-9a-f])").unwrap()
 });
@@ -413,10 +448,17 @@ static FROM: LazyLock<Regex> = LazyLock::new(|| {
 /// Users and addresses of system messages are in their text.
 fn system(r: &mut Record, event: &str, msg: &str) {
     r.set(F::Message, msg);
-    if let Some(c) = USER.captures(msg) {
-        let u = (1..=6).find_map(|i| c.get(i));
-        r.set(F::User, u.map_or("", |m| m.as_str()));
-    }
+    let user = USER_NAME
+        .captures(msg)
+        .map(|c| c[1].to_string())
+        .or_else(|| {
+            // "user authentication failed" names nobody.
+            USER.captures_iter(msg)
+                .filter_map(|c| (1..=5).find_map(|i| c.get(i)))
+                .map(|m| m.as_str().to_string())
+                .find(|u| !u.eq_ignore_ascii_case("authentication"))
+        });
+    r.set(F::User, user.as_deref().unwrap_or(""));
     if let Some(c) = FROM.captures(msg)
         && is_ip(&c[1])
     {
@@ -427,5 +469,10 @@ fn system(r: &mut Record, event: &str, msg: &str) {
         r.set(F::Outcome, "success");
     } else if e.contains("fail") {
         r.set(F::Outcome, "failure");
+    } else if let Some(c) = ADMIN.captures(msg) {
+        r.set(F::Category, "auth");
+        if c[1].eq_ignore_ascii_case("in") {
+            r.set(F::Outcome, "success");
+        }
     }
 }

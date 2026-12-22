@@ -181,10 +181,53 @@ impl<'a> Cur<'a> {
             .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | ':')))
             .unwrap_or(t.len());
         let w = t[..end].trim_end_matches(':');
+        // `10:15:30+01`, but not `10:15:30 -12 items`.
+        if w.len() == 3 && !w.starts_with(char::is_alphabetic) && t.len() < self.0.len() {
+            return None;
+        }
         let o = zone(w)?;
         self.0 = &t[w.len()..];
         Some(o)
     }
+}
+
+/// A zone name whose offset is not resolved ([`zone`]): not a host.
+pub fn is_zone_name(w: &str) -> bool {
+    matches!(
+        w,
+        "BST"
+            | "IST"
+            | "CST"
+            | "JST"
+            | "KST"
+            | "WET"
+            | "WEST"
+            | "EET"
+            | "EEST"
+            | "MSK"
+            | "SGT"
+            | "HKT"
+            | "AST"
+            | "ADT"
+            | "AKST"
+            | "AKDT"
+            | "HST"
+            | "NST"
+            | "NDT"
+            | "BRT"
+            | "ART"
+            | "SAST"
+            | "GST"
+            | "PKT"
+            | "TRT"
+            | "AEST"
+            | "AEDT"
+            | "ACST"
+            | "ACDT"
+            | "AWST"
+            | "NZST"
+            | "NZDT"
+    )
 }
 
 /// The offset of `Z`, `+02:00`, `-0600`, or of a zone name that means one
@@ -206,7 +249,10 @@ pub fn zone(z: &str) -> Option<i32> {
                 b'-' => -1,
                 _ => return None,
             };
-            let d: String = z[1..].chars().filter(|c| *c != ':').collect();
+            let mut d: String = z[1..].chars().filter(|c| *c != ':').collect();
+            if d.len() == 2 {
+                d.push_str("00");
+            }
             if d.len() != 4 || !d.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }

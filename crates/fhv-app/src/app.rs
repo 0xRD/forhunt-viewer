@@ -3555,7 +3555,9 @@ impl App {
 
     /// Opens the session's file and applies the session to it.
     pub(crate) fn apply_session(&mut self, s: &session::Session) {
-        self.open(&s.file);
+        // The session is of a table: a log that was opened as text must not
+        // become a new timeline without its tags.
+        self.open_plain(s.file.clone());
         if let Some(t) = self.tabs.iter_mut().find(|t| t.path == s.file) {
             let warn = session::apply(t, s);
             if let Some(r) = &s.rules {

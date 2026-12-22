@@ -2,6 +2,7 @@
 //! CEF, LEEF and quoted CSV.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use crate::time::{self, Stamp};
 
@@ -19,6 +20,27 @@ pub struct Header<'a> {
 /// Splits off a syslog header (RFC 3164, RFC 5424, or just a date). A line
 /// without one is all body.
 pub fn header(line: &str) -> Header<'_> {
+    let h = one_header(line);
+    // `Mar  1 12:00:05 relay Mar 01 2024 17:00:00 fw1 : text`: the device's
+    // own header behind the relay's. Its time is the event's, unless only the
+    // relay's names its zone.
+    if h.prog.is_empty()
+        && !h.host.is_empty()
+        && time::any(h.body).is_some()
+        && let inner = one_header(h.body)
+        && let (Some(own), Some(relay)) = (inner.stamp, h.stamp)
+        && !(inner.host.is_empty() && inner.prog.is_empty())
+    {
+        let known = own.offset.is_some() || relay.offset.is_none();
+        return Header {
+            stamp: Some(if known { own } else { relay }),
+            ..inner
+        };
+    }
+    h
+}
+
+fn one_header(line: &str) -> Header<'_> {
     let line = line.trim_start_matches('\u{feff}').trim();
     let mut s = line;
     if let Some(t) = s.strip_prefix('<')
@@ -40,7 +62,7 @@ pub fn header(line: &str) -> Header<'_> {
             stamp: Some(st),
             host: nil(host),
             prog: nil(app).trim_end_matches(':'),
-            body: body.strip_prefix("- ").unwrap_or(body),
+            body: structured_data(body),
         };
     }
     let Some((st, rest)) = time::any(s) else {
@@ -54,6 +76,11 @@ pub fn header(line: &str) -> Header<'_> {
         body: rest.trim_start_matches([' ', ':']),
         ..Header::default()
     };
+    // `10:15:30 BST: text`
+    let (zone, after) = word(h.body);
+    if time::is_zone_name(zone.trim_end_matches(':')) {
+        h.body = after.trim_start_matches([' ', ':']);
+    }
     // `host prog[pid]: body`, `host: body`, `prog: body`, `host body`.
     let (a, after) = word(h.body);
     if let Some(p) = program(a) {
@@ -66,6 +93,65 @@ pub fn header(line: &str) -> Header<'_> {
         }
     }
     h
+}
+
+/// What follows the structured data of an RFC 5424 line: `-`, or elements
+/// like `[meta sequenceId="1"]` (OPNsense). Devices that write their whole
+/// message as such an element keep it.
+fn structured_data(s: &str) -> &str {
+    if let Some(t) = s.strip_prefix("- ") {
+        return t;
+    }
+    let b = s.as_bytes();
+    let mut i = 0;
+    while b.get(i) == Some(&b'[') {
+        let (mut quoted, mut pair, mut j) = (false, false, i + 1);
+        loop {
+            match b.get(j) {
+                Some(b'\\') if quoted => j += 1,
+                Some(b'"') => {
+                    pair |= !quoted && b[j - 1] == b'=';
+                    quoted = !quoted;
+                }
+                Some(b']') if !quoted => break,
+                Some(_) => {}
+                None => return s,
+            }
+            j += 1;
+        }
+        // `[alice] Peer Connection Initiated`: text.
+        if !pair {
+            break;
+        }
+        i = j + 1;
+    }
+    let rest = s[i..].trim_start().trim_start_matches('\u{feff}');
+    if rest.is_empty() { s } else { rest }
+}
+
+/// True if a format's own mark (`CEF:0|`, `%ASA-6-302013`) at byte `at` of
+/// `line` is the device's, not text inside a value: a user name or a URL
+/// must not pass for a line of another firewall.
+pub(crate) fn leads(line: &str, at: usize) -> bool {
+    let plain = |before: &str| {
+        !before.contains(['"', '\''])
+            && before.bytes().filter(|c| *c == b',').count() < 4
+            && !before
+                .as_bytes()
+                .split(|c| matches!(c, b' ' | b',' | b'\t'))
+                .any(at_key)
+    };
+    let before = &line[..at];
+    let touches = before.bytes().next_back().is_none_or(|c| {
+        matches!(c, b' ' | b'\t' | b',' | b':' | b'>' | b']' | b'-') || !c.is_ascii()
+    });
+    // The header itself can hold pairs (RFC 5424 structured data).
+    touches
+        && (plain(before) || {
+            let body = header(line).body;
+            let from = (body.as_ptr() as usize).saturating_sub(line.as_ptr() as usize);
+            line.get(from..at).is_none_or(plain)
+        })
 }
 
 fn nil(s: &str) -> &str {
@@ -106,6 +192,18 @@ fn at_key(s: &[u8]) -> bool {
 /// unquoted value runs up to the next `name=`. Text that is not a pair is
 /// skipped.
 pub fn pairs(s: &str) -> Pairs<'_> {
+    read_pairs(s, false)
+}
+
+/// [`pairs`] of a device that escapes the quotes inside its values: `\"`
+/// never ends one, so what a user typed cannot add fields.
+pub fn escaped_pairs(s: &str) -> Pairs<'_> {
+    read_pairs(s, true)
+}
+
+fn read_pairs(s: &str, escaped: bool) -> Pairs<'_> {
+    // For `"` and `'`: no quote from here on closes a value.
+    let mut open = [false; 2];
     let b = s.as_bytes();
     let mut out = Pairs::new();
     let mut i = 0;
@@ -127,7 +225,10 @@ pub fn pairs(s: &str) -> Pairs<'_> {
         i = eq + 1;
         match b.get(i) {
             Some(&q @ (b'"' | b'\'')) => {
-                let end = quoted_end(b, i, q);
+                let end = escaped
+                    .then(|| escaped_end(b, i, q))
+                    .flatten()
+                    .unwrap_or_else(|| quoted_end(b, i, q, &mut open[usize::from(q == b'"')]));
                 let v = &s[i + 1..end];
                 out.push((key, unescape(v)));
                 i = (end + 1).min(b.len());
@@ -158,8 +259,10 @@ pub fn pairs(s: &str) -> Pairs<'_> {
 
 /// The closing quote of the value opened at `i`: the first one followed by
 /// a separator and a key, or by the end; else the first before a separator.
-/// (Devices do not all escape the quotes inside their values.)
-fn quoted_end(b: &[u8], i: usize, q: u8) -> usize {
+/// (Devices do not all escape the quotes inside their values.) `open` is set
+/// once a search reached the end of the line for nothing: later ones would
+/// too, and a line full of quotes would take quadratic time.
+fn quoted_end(b: &[u8], i: usize, q: u8, open: &mut bool) -> usize {
     let mut fallback = None;
     let mut j = i + 1;
     while j < b.len() {
@@ -173,11 +276,30 @@ fn quoted_end(b: &[u8], i: usize, q: u8) -> usize {
             }
             if fallback.is_none() && matches!(b.get(j + 1), Some(b' ' | b',' | b'\t')) {
                 fallback = Some(j);
+                if *open {
+                    break;
+                }
             }
         }
         j += 1;
     }
+    *open = true;
     fallback.unwrap_or(b.len())
+}
+
+/// The first quote after `i` that no backslash escapes, if a value can end
+/// there.
+fn escaped_end(b: &[u8], i: usize, q: u8) -> Option<usize> {
+    let mut j = i + 1;
+    while j < b.len() {
+        match b[j] {
+            b'\\' => j += 1,
+            c if c == q => return closes(b, j).then_some(j),
+            _ => {}
+        }
+        j += 1;
+    }
+    None
 }
 
 fn closes(b: &[u8], j: usize) -> bool {
@@ -240,7 +362,9 @@ fn header_fields(s: &str, n: usize) -> Option<(Vec<&str>, &str)> {
 /// What follows `tag`. Some relays take `CEF:` for the program's name and
 /// drop it: the message then starts with the version.
 fn start<'a>(line: &'a str, tag: &str, versions: &[&str]) -> Option<&'a str> {
-    if let Some(i) = line.find(tag) {
+    if let Some(i) = line.find(tag)
+        && leads(line, i)
+    {
         return Some(&line[i + tag.len()..]);
     }
     if !line.contains('|') {
@@ -299,19 +423,23 @@ fn labelled(p: Pairs<'_>) -> Pairs<'_> {
     if !p.iter().any(|(k, _)| k.ends_with("Label")) {
         return p;
     }
+    let keys: HashSet<&str> = p.iter().map(|(k, _)| *k).collect();
+    let mut labels: HashMap<&str, &str> = HashMap::new();
+    for (k, l) in &p {
+        if let Some(base) = k.strip_suffix("Label")
+            && !l.is_empty()
+        {
+            labels.entry(base).or_insert(l);
+        }
+    }
     let mut out = Pairs::with_capacity(p.len());
     for (k, v) in &p {
-        if let Some(base) = k.strip_suffix("Label")
-            && p.iter().any(|(o, _)| o == &base)
-        {
+        if k.strip_suffix("Label").is_some_and(|b| keys.contains(b)) {
             continue;
         }
-        let label = p
-            .iter()
-            .find(|(o, l)| o.strip_suffix("Label") == Some(k) && !l.is_empty());
-        match label {
+        match labels.get(k) {
             // The value carries its label; the caller sees "label\u{1f}value".
-            Some((_, l)) => out.push((k, Cow::Owned(format!("{l}\u{1f}{v}")))),
+            Some(l) => out.push((k, Cow::Owned(format!("{l}\u{1f}{v}")))),
             None => out.push((k, v.clone())),
         }
     }
@@ -324,28 +452,52 @@ pub fn leef(line: &str) -> Option<Event<'_>> {
     let s = start(line, "LEEF:", &["1.0|", "2.0|"])?;
     let two = s.starts_with('2');
     let (h, mut ext) = header_fields(s, 5)?;
-    let mut sep = "\t";
+    let mut sep = String::from("\t");
     if two && let Some((d, rest)) = ext.split_once('|') {
         // `^`, `x09`, `0x7c` or nothing.
         let hex = d.trim_start_matches("0x").trim_start_matches('x');
         if d.is_empty() || d.chars().count() == 1 || hex.len() < d.len() {
             ext = rest;
             if d.chars().count() == 1 {
-                sep = d;
+                sep = d.to_string();
+            } else if let Some(c) = u8::from_str_radix(hex, 16).ok().filter(u8::is_ascii) {
+                sep = char::from(c).to_string();
             }
         }
     }
-    if !ext.contains(sep) && ext.contains("#011") {
-        sep = "#011";
-    }
-    let ext: Pairs = if ext.contains(sep) {
-        ext.split(sep)
-            .filter_map(|p| p.split_once('='))
-            .map(|(k, v)| (k.trim(), Cow::Borrowed(v.trim())))
-            .collect()
+    let sep = sep.as_str();
+    let sep = if !ext.contains(sep) && ext.contains("#011") {
+        "#011"
     } else {
-        pairs(ext)
+        sep
     };
+    let ext: Pairs =
+        if !two && !ext.contains(sep) && ext.split('|').skip(1).any(|p| at_key(p.as_bytes())) {
+            // Palo Alto documents `|` between attributes; a value may hold one.
+            let mut out = Pairs::new();
+            for part in ext.split('|') {
+                match part.split_once('=') {
+                    Some((k, v)) if at_key(part.as_bytes()) => {
+                        out.push((k, Cow::Borrowed(v.trim())));
+                    }
+                    _ => {
+                        if let Some((_, v)) = out.last_mut() {
+                            let v = v.to_mut();
+                            v.push('|');
+                            v.push_str(part);
+                        }
+                    }
+                }
+            }
+            out
+        } else if ext.contains(sep) {
+            ext.split(sep)
+                .filter_map(|p| p.split_once('='))
+                .map(|(k, v)| (k.trim(), Cow::Borrowed(v.trim())))
+                .collect()
+        } else {
+            pairs(ext)
+        };
     Some(Event {
         vendor: unescape(h[1].trim()),
         product: unescape(h[2].trim()),

@@ -27,6 +27,8 @@ re! {
     J_ENDS = r"([0-9a-fA-F.:]+)[(/](\d+)\)?->([0-9a-fA-F.:]+)[(/](\d+)";
     // `action=DROP, threat-severity=HIGH`, `URL=example.com OBJ=/`.
     J_BARE = r#"\b(URL|action|threat-severity|name)=(?:"([^"]*)"|([^\s,"]+))"#;
+    // `src-nat dst-nat 6 policy zone zone session`, before Junos 12.
+    J_OLD_RULES = r"^ (\S+) (\S+) (\d+) (\S+) (\S+) (\S+) (\d+)\b";
     J_WHY = r"session (created|closed|denied)(?: ([^:]*):)?";
     J_BYTES = r"(\d+)\((\d+)\) (\d+)\((\d+)\) (\d+)";
     J_USER = r"(?i)\buser '?([^' ,]+)'?";
@@ -38,7 +40,7 @@ re! {
     WG_FLOW = r"^((?:[a-z_]+=\S+ )*)(Allow|Deny|Drop|Block|[A-Z][a-z]+) (\S+) (\S+) (?:(\d+) )?([a-z0-9/]+) (?:(\d+) (\d+) )?([0-9a-fA-F.:]+) ([0-9a-fA-F.:]+)(?: (\d+) (\d+))?(?: |$)";
     WG_POLICY = r"\(([^()]+)\)\s*$";
     WG_USER = r"(?i)\b(?:user|for) '?([^\s']+@[^\s']+|[^\s']+)'?";
-    WG_FROM = r"\bfrom (?:client )?([0-9a-fA-F.:]*[0-9a-fA-F](?:::)?)(?::(\d+))?(?:[\s,.]|$)(?:.*?\bto ([0-9a-fA-F.:]*[0-9a-fA-F](?:::)?)(?:[\s,.]|$))?";
+    WG_FROM = r"\bfrom (?:client )?([0-9a-fA-F.:]*[0-9a-fA-F](?:::)?)(?:[\s,.]|$)(?:.*?\bto ([0-9a-fA-F.:]*[0-9a-fA-F](?:::)?)(?:[\s,.]|$))?";
     WG_NAMES = r"Source IP Address: (\S+)(?: Source Port: (\d+))?(?: Destination IP Address: (\S+))?(?: Destination Port: (\d+))?";
     WG_AGAINST = r"\bagainst (?:server )?([0-9a-fA-F.:]*[0-9a-fA-F](?:::)?)(?:[\s,.]|$)";
     // Any message may name `alice@Firebox-DB`.
@@ -190,6 +192,16 @@ fn labelled(kv: &mut Pairs, labels: &[&str]) -> Option<String> {
     None
 }
 
+/// No NAT: the address family's zero address.
+fn untranslated(r: &mut Record) {
+    for (ip, port) in [(F::NatSrcIp, F::NatSrcPort), (F::NatDstIp, F::NatDstPort)] {
+        if matches!(r.get(ip), "0.0.0.0" | "::") {
+            r.fields[ip as usize].clear();
+            r.fields[port as usize].clear();
+        }
+    }
+}
+
 pub fn cef(p: Product, line: &str, h: &Header) -> Option<Record> {
     let e: Event = text::cef(line).or_else(|| text::leef(line))?;
     let mut r = Record::new(p, h);
@@ -267,7 +279,13 @@ pub fn cef(p: Product, line: &str, h: &Header) -> Option<Record> {
             if let Some(s) = labelled(&mut kv, &["Elapsed time in seconds"]) {
                 r.set(F::Duration, &s);
             }
-            let cat = match &*e.name.to_ascii_uppercase() {
+            // LEEF has no name: its `cat`.
+            let kind = match &*e.name {
+                "" => peek(&kv, "cat").to_string(),
+                n => n.to_string(),
+            };
+            r.or(F::LogType, &kind);
+            let cat = match &*kind.to_ascii_uppercase() {
                 "TRAFFIC" => "traffic",
                 "THREAT" if e.id.contains("url") => "web",
                 "THREAT" | "WILDFIRE" => "threat",
@@ -299,35 +317,34 @@ pub fn cef(p: Product, line: &str, h: &Header) -> Option<Record> {
         r.or(F::Threat, &u);
     }
     r.map(&mut kv, CEF);
-    // The address family of untranslated traffic.
-    for (ip, port) in [(F::NatSrcIp, F::NatSrcPort), (F::NatDstIp, F::NatDstPort)] {
-        if matches!(r.get(ip), "0.0.0.0" | "::") {
-            r.fields[ip as usize].clear();
-            r.fields[port as usize].clear();
-        }
-    }
+    untranslated(&mut r);
     if p == Product::WatchGuard && !r.has(F::SrcIp) && r.has(F::Message) {
         let msg = r.get(F::Message).to_string();
         sentence(&mut r, &msg);
     }
     kvlogs::sonic_proto(&mut r);
     r.or(F::Message, &e.name);
+    // SonicWall: connection opened, closed.
+    if p == Product::SonicWall && matches!(&*e.id, "98" | "537") {
+        r.or(F::Outcome, "allowed");
+    }
     let words = format!("{} {} {}", e.name, e.id, r.get(F::Message)).to_ascii_lowercase();
     let login = ["login", "authentication", "logged in"]
         .iter()
         .any(|w| words.contains(w));
+    let said = crate::said(
+        &format!("{} {} {}", e.name, e.id, r.get(F::Message)),
+        r.get(F::User),
+    );
+    let has = |w: &[&str]| crate::has_word(&said, w);
     if login && !r.has(F::Outcome) {
-        if ["denied", "fail", "reject", "unknown user"]
-            .iter()
-            .any(|w| words.contains(w))
-        {
+        if has(&["denied", "fail", "reject", "unknown user", "unsucce"]) {
             r.set(F::Outcome, "failure");
-        } else if ["success", "allowed", "accepted"]
-            .iter()
-            .any(|w| words.contains(w))
-        {
+        } else if has(&["success", "allowed", "accepted"]) {
             r.set(F::Outcome, "success");
         }
+    } else if p == Product::SonicWall && has(&["dropped", "blocked", "denied", "rejected"]) {
+        r.or(F::Outcome, "blocked");
     }
     let vpn = ["vpn", "ipsec", "globalprotect", "ike"]
         .iter()
@@ -496,6 +513,7 @@ fn checkpoint_fields(r: &mut Record, kv: &mut Pairs, product: &str) {
         r.set(F::Threat, &u);
     }
     r.map(kv, CHECKPOINT);
+    untranslated(r);
     let p = product.to_ascii_lowercase();
     let op = peek(kv, "operation").to_ascii_lowercase();
     let login =
@@ -529,29 +547,56 @@ fn checkpoint_fields(r: &mut Record, kv: &mut Pairs, product: &str) {
     }
     if login {
         // `action` is always Accept for these: the result is elsewhere.
-        let status = format!(
-            "{} {} {} {}",
-            peek(kv, "audit_status"),
-            peek(kv, "auth_status"),
-            r.get(F::Action),
-            r.get(F::Message)
-        )
-        .to_ascii_lowercase();
-        if status.contains("fail") {
-            r.set(F::Outcome, "failure");
-        } else if status.contains("success") || op == "log in" || status.contains("log in") {
-            r.set(F::Outcome, "success");
-        } else {
-            r.set(F::Outcome, "");
-        }
+        // The status decides before the text, which can hold any name.
+        let status = format!("{} {}", peek(kv, "audit_status"), peek(kv, "auth_status"));
+        let user = r.get(F::User).to_string();
+        let verdict = [&*status, r.get(F::Action), r.get(F::Message)]
+            .iter()
+            .map(|t| crate::said(t, &user))
+            .find_map(|t| {
+                if crate::has_word(&t, &["fail", "unsucce"]) {
+                    Some("failure")
+                } else if crate::has_word(&t, &["success", "log in"]) {
+                    Some("success")
+                } else {
+                    None
+                }
+            });
+        let out = verdict.unwrap_or(if op == "log in" { "success" } else { "" });
+        r.fields[F::Outcome as usize].clear();
+        r.set(F::Outcome, out);
     }
 }
 
 // ---------------------------------------------------------------- Juniper SRX
 
 pub fn is_juniper(line: &str) -> bool {
-    line.contains("junos@")
-        || line.contains('_') && (JUNOS_TAG.is_match(line) || JUNOS_APP.is_match(line))
+    if line.contains("junos@") {
+        return true;
+    }
+    if !line.contains('_') {
+        return false;
+    }
+    let Some(c) = JUNOS_TAG.captures(line) else {
+        return JUNOS_APP.is_match(line);
+    };
+    // `LOGIN_SUCCESS: `, `UI_THEME: `: anyone's words, unless one of the
+    // system's own programs says them.
+    let common = ["UI_", "LOGIN_", "IKE_", "SSHD_", "NSD_"];
+    if !common.iter().any(|p| c[1].starts_with(p)) {
+        return true;
+    }
+    // `mgd[12]: `, also on lines whose header was taken off.
+    let before = line[..c.get(1).map_or(0, |m| m.start())].trim_end_matches([':', ' ']);
+    let word = before.rsplit(' ').next().unwrap_or("");
+    let prog = word.split('[').next().unwrap_or("");
+    let ours = |p| {
+        matches!(
+            p,
+            "mgd" | "sshd" | "login" | "kmd" | "iked" | "ikemd" | "nsd" | "jsd" | "cli" | "pkid"
+        )
+    };
+    ours(prog) || ours(text::header(line).prog)
 }
 
 const JUNIPER: &[(F, &[&str])] = &[
@@ -672,7 +717,11 @@ pub fn juniper(line: &str, h: &Header) -> Option<Record> {
         _ => "",
     };
     r.or(F::Action, action);
-    let out = if action == "create" {
+    let low = r.get(F::Action).to_ascii_lowercase();
+    let out = if name.starts_with("IDP_") && (low.starts_with("close") || low.starts_with("drop")) {
+        // The attack's connection was reset.
+        "blocked"
+    } else if action == "create" {
         "allowed"
     } else {
         outcome(r.get(F::Action))
@@ -696,10 +745,11 @@ pub fn juniper(line: &str, h: &Header) -> Option<Record> {
     };
     r.set(F::Category, cat);
     if cat == "auth" && !r.has(F::Outcome) {
-        let l = line.to_ascii_lowercase();
-        if l.contains("fail") || l.contains("invalid") {
+        let l = crate::said(line, r.get(F::User));
+        if crate::has_word(&l, &["fail", "invalid"]) {
             r.set(F::Outcome, "failure");
-        } else if starts(&["UI_LOGIN_EVENT", "UI_AUTH_EVENT"]) || l.contains("accepted") {
+        } else if starts(&["UI_LOGIN_EVENT", "UI_AUTH_EVENT"]) || crate::has_word(&l, &["accepted"])
+        {
             r.set(F::Outcome, "success");
         }
     }
@@ -760,6 +810,12 @@ fn plain_flow(r: &mut Record, msg: &str) {
             r.set(F::SrcZone, &c[7]);
             r.set(F::DstZone, &c[8]);
             r.more("session-id", &c[9]);
+        } else if let Some(c) = J_OLD_RULES.captures(rest) {
+            r.set(F::Protocol, &c[3]);
+            r.set(F::Rule, &c[4]);
+            r.set(F::SrcZone, &c[5]);
+            r.set(F::DstZone, &c[6]);
+            r.more("session-id", &c[7]);
         } else if let Some(p) = rest.trim().split([' ', '(']).next() {
             // `session denied a/1->b/2 junos-ssh 6(0) policy zone zone`
             r.set(F::Protocol, p);
@@ -906,11 +962,17 @@ fn sentence(r: &mut Record, msg: &str) {
     if let Some(c) = WG_AGAINST.captures(msg).filter(|c| crate::is_ip(&c[1])) {
         r.set(F::DstIp, &c[1]);
     }
-    if let Some(c) = WG_FROM.captures(msg).filter(|c| crate::is_ip(&c[1])) {
-        r.set(F::SrcIp, &c[1]);
-        r.set(F::SrcPort, c.get(2).map_or("", |m| m.as_str()));
-        if let Some(d) = c.get(3).filter(|d| crate::is_ip(d.as_str())) {
-            r.set(F::DstIp, d.as_str());
+    if let Some(c) = WG_FROM.captures(msg) {
+        for (m, ip, port) in [
+            (c.get(1), F::SrcIp, F::SrcPort),
+            (c.get(2), F::DstIp, F::DstPort),
+        ] {
+            let (a, p) = crate::split_addr(m.map_or("", |m| m.as_str()));
+            if !crate::is_ip(a) {
+                break;
+            }
+            r.set(ip, a);
+            r.set(port, p);
         }
     }
     if let Some(c) = WG_NAMES.captures(msg) {
@@ -923,6 +985,7 @@ fn sentence(r: &mut Record, msg: &str) {
             r.set(f, c.get(i).map_or("", |m| m.as_str()));
         }
     }
+    let said = crate::said(msg, r.get(F::User));
     let attack = has(&["attack", "flood", "scan", "botnet", "virus", "spoof"]);
     let cat = if vpn {
         "vpn"
@@ -935,7 +998,8 @@ fn sentence(r: &mut Record, msg: &str) {
     };
     r.set(F::Category, cat);
     if login || vpn {
-        if has(&["fail", "reject", "denied", "locked"]) {
+        let has = |w: &[&str]| crate::has_word(&said, w);
+        if has(&["fail", "reject", "denied", "locked", "unsucce"]) {
             r.set(F::Outcome, "failure");
         } else if has(&[
             "logged in",

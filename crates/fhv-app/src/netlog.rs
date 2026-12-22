@@ -8,13 +8,14 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use fhv_engine::dialect::{Encoding, transcode};
 use fhv_netlog::{Conn, F, Record};
 use rayon::prelude::*;
 
 use crate::convert::{Converted, Reader};
 
 /// Part of the cache key: raise it when the parsers or the columns change.
-const VERSION: &str = "1";
+const VERSION: &str = "2";
 
 /// Bytes parsed at once; a line longer than `LINE_MAX` is cut.
 const BLOCK: usize = 8 << 20;
@@ -28,12 +29,38 @@ pub fn is_log(path: &Path) -> bool {
     let Ok(f) = std::fs::File::open(path) else {
         return false;
     };
+    let head = head(f, path);
+    !head.contains(&0) && fhv_netlog::sniff(&decode_head(&head))
+}
+
+/// The first bytes of a file, unzipped and as UTF-8 if they were UTF-16.
+fn head(f: std::fs::File, path: &Path) -> Vec<u8> {
     let mut head = Vec::with_capacity(HEAD);
     // An error after some bytes (a truncated .gz) still leaves a start.
-    let _ = unzipped(BufReader::new(f), path)
+    let _ = text_of(BufReader::new(f), path)
         .take(HEAD as u64)
         .read_to_end(&mut head);
-    !head.contains(&0) && fhv_netlog::sniff(&decode(&head))
+    head
+}
+
+/// The time of the first line that has one, to read rotated files
+/// (`asa.log.1`, `asa.log`) in the order they were written.
+fn first_time(path: &Path) -> Option<String> {
+    let f = std::fs::File::open(path).ok()?;
+    let latest = latest(&f);
+    decode_head(&head(f, path))
+        .lines()
+        .take(100)
+        .find_map(|l| fhv_netlog::parse(l)?.stamp)
+        .map(|s| s.with_year(latest).text())
+}
+
+/// The latest year a time without one can be in: that of the file.
+fn latest(f: &std::fs::File) -> i64 {
+    match f.metadata().map_or(0, |m| mtime(&m).as_secs() as i64) {
+        0 => now(),
+        t => t,
+    }
 }
 
 /// The logs inside folders, sorted by path (links are not followed).
@@ -70,15 +97,85 @@ fn unzipped<'a>(r: impl Read + 'a, path: &Path) -> Box<dyn Read + 'a> {
     }
 }
 
-/// UTF-8, else Latin-1 (older devices).
+/// The text of a file: unzipped, and UTF-16 with a byte order mark (saved
+/// by Windows tools) as UTF-8.
+fn text_of<'a>(r: impl Read + 'a, path: &Path) -> Box<dyn Read + 'a> {
+    let mut r = unzipped(r, path);
+    let mut mark = Vec::new();
+    let failed = r.by_ref().take(2).read_to_end(&mut mark).err();
+    let enc = match mark[..] {
+        [0xFF, 0xFE] => Encoding::Utf16Le,
+        [0xFE, 0xFF] => Encoding::Utf16Be,
+        _ => {
+            let start = std::io::Cursor::new(mark);
+            return match failed {
+                Some(e) => Box::new(start.chain(Failed(Some(e)))),
+                None => Box::new(start.chain(r)),
+            };
+        }
+    };
+    Box::new(Utf16 {
+        r,
+        enc,
+        rest: Vec::new(),
+        out: std::io::Cursor::default(),
+    })
+}
+
+/// An error met too early, given again where the text stops.
+struct Failed(Option<std::io::Error>);
+
+impl Read for Failed {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        self.0.take().map_or(Ok(0), Err)
+    }
+}
+
+struct Utf16<R> {
+    r: R,
+    enc: Encoding,
+    /// Bytes of a character cut by the end of a block.
+    rest: Vec<u8>,
+    out: std::io::Cursor<Vec<u8>>,
+}
+
+impl<R: Read> Read for Utf16<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = self.out.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            let had = self.rest.len();
+            self.r.by_ref().take(64 << 10).read_to_end(&mut self.rest)?;
+            if self.rest.len() == had {
+                return Ok(0);
+            }
+            let mut out = Vec::new();
+            let used = transcode(self.enc, &self.rest, &mut out);
+            self.rest.drain(..used);
+            self.out = std::io::Cursor::new(out);
+        }
+    }
+}
+
+/// A line: UTF-8, else Windows-1252 (older devices).
 fn decode(b: &[u8]) -> std::borrow::Cow<'_, str> {
     match std::str::from_utf8(b) {
         Ok(s) => s.into(),
-        // Cut in the middle of a character by the end of the buffer.
-        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&b[..e.valid_up_to()])
-            .into_owned()
-            .into(),
-        Err(_) => b.iter().map(|c| *c as char).collect::<String>().into(),
+        Err(_) => {
+            let mut out = Vec::with_capacity(b.len() + 16);
+            transcode(Encoding::Windows1252, b, &mut out);
+            String::from_utf8_lossy(&out).into_owned().into()
+        }
+    }
+}
+
+/// The start of a file: its end may cut a character.
+fn decode_head(b: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(b) {
+        Err(e) if e.error_len().is_none() => decode(&b[..e.valid_up_to()]),
+        _ => decode(b),
     }
 }
 
@@ -177,7 +274,9 @@ pub fn run(
     for p in inputs {
         let m = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
         bytes += m.len();
-        h.update(p.as_os_str().as_encoded_bytes());
+        // The same relative path names other files in another folder.
+        let full = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+        h.update(full.as_os_str().as_encoded_bytes());
         h.update(&[0]);
         h.update(&m.len().to_le_bytes());
         h.update(&mtime(&m).as_nanos().to_le_bytes());
@@ -261,12 +360,14 @@ fn write_csv(
     let mut stats = Stats::default();
     let mut warnings = Vec::new();
     let mut open = Connections::default();
-    for p in inputs {
+    let mut inputs: Vec<(Option<String>, &PathBuf)> =
+        inputs.par_iter().map(|p| (first_time(p), p)).collect();
+    inputs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, p) in inputs {
         let f = std::fs::File::open(p).map_err(|e| at(p, e))?;
-        // The latest year a time without one can be in.
-        let latest = f.metadata().map_or(0, |m| mtime(&m).as_secs() as i64);
-        let latest = if latest == 0 { now() } else { latest };
-        let mut r = unzipped(BufReader::with_capacity(1 << 20, Counted(f, done)), p);
+        let latest = latest(&f);
+        let mut long = 0;
+        let mut r = text_of(BufReader::with_capacity(1 << 20, Counted(f, done)), p);
         let name = p.display().to_string();
         let (mut buf, mut line, mut end) = (Vec::new(), 1, false);
         while !end {
@@ -288,11 +389,22 @@ fn write_csv(
             let rest = buf.split_off(cut);
             let (rows, s) = block(&buf, &name, line, latest, &mut open);
             line += s.lines;
+            if !end && !buf.ends_with(b"\n") {
+                // The rest of the line has the same number.
+                line -= 1;
+                long += 1;
+            }
             stats.add(s);
             for r in rows {
                 w.write_all(&r).map_err(|e| at(out, e))?;
             }
             buf = rest;
+        }
+        if long > 0 {
+            warnings.push(format!(
+                "{name}: lines over {} MB were cut into several rows",
+                LINE_MAX >> 20
+            ));
         }
     }
     w.flush().map_err(|e| at(out, e))?;
@@ -305,27 +417,56 @@ fn now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Open connections of Cisco ASA: device and number, and whether it was
-/// outbound. Its closing lines do not say who started a connection.
+/// Open connections of Cisco ASA, by device and number: their ends, the one
+/// that opened it first. The closing lines do not say who started it, and
+/// name the ends in the order of the interfaces.
+///
+/// Numbers come back after a restart, and devices without a name share
+/// theirs, so the ends must be the same too.
 #[derive(Default)]
-struct Connections(HashMap<(String, u64), bool>);
+struct Connections(HashMap<(String, u64), Vec<[String; 4]>>);
+
+/// Connections kept for one number.
+const SAME_NUMBER: usize = 8;
 
 impl Connections {
     fn direct(&mut self, r: &mut Record) {
         let Some(c) = r.conn else { return };
         let host = r.get(F::Computer).to_string();
+        let [a, b, c1, d] =
+            [F::SrcIp, F::SrcPort, F::DstIp, F::DstPort].map(|f| r.get(f).to_string());
+        let ends = [a, b, c1, d];
         match c {
-            Conn::Built(id, out) => {
-                self.0.insert((host, id), out);
+            Conn::Built(id, _) => {
+                let v = self.0.entry((host, id)).or_default();
+                if v.len() == SAME_NUMBER {
+                    v.remove(0);
+                }
+                v.push(ends);
             }
-            Conn::Teardown(id) => match self.0.remove(&(host, id)) {
-                Some(true) => r.swap_ends(),
-                Some(false) => {}
-                None => r.extra.push((
-                    "Direction".into(),
-                    "not in this log (opened before it starts)".into(),
-                )),
-            },
+            Conn::Teardown(id) => {
+                let turned = [&ends[2], &ends[3], &ends[0], &ends[1]];
+                if let Some(v) = self.0.get_mut(&(host.clone(), id))
+                    && let Some(i) = v
+                        .iter()
+                        .rposition(|e| *e == ends || e.iter().eq(turned.iter().copied()))
+                {
+                    let turn = v.remove(i) != ends;
+                    if v.is_empty() {
+                        self.0.remove(&(host, id));
+                    }
+                    if turn {
+                        r.swap_ends();
+                    }
+                    return;
+                }
+                let why = if id == u64::MAX {
+                    "not known (this line does not say who started it)"
+                } else {
+                    "not in this log (opened before it starts)"
+                };
+                r.extra.push(("Direction".into(), why.into()));
+            }
         }
     }
 }
@@ -453,11 +594,13 @@ fn json(extra: &[(String, String)]) -> String {
         return String::new();
     }
     let mut out = String::from("{");
+    let mut seen: HashMap<&str, usize> = HashMap::with_capacity(extra.len());
     for (i, (k, v)) in extra.iter().enumerate() {
-        let before = extra[..i].iter().filter(|(o, _)| o == k).count();
-        let k = match before {
-            0 => serde_json::json!(k),
-            n => serde_json::json!(format!("{k} ({})", n + 1)),
+        let n = seen.entry(k).or_default();
+        *n += 1;
+        let k = match *n {
+            1 => serde_json::json!(k),
+            n => serde_json::json!(format!("{k} ({n})")),
         };
         if i > 0 {
             out.push(',');
@@ -663,6 +806,84 @@ mod tests {
         let done = wait(&Conversion::start(vec![dir], d.path())).unwrap();
         let readers: Vec<_> = done.iter().map(|c| c.reader).collect();
         assert_eq!(readers, [Reader::Forhunt, Reader::Netlog]);
+    }
+
+    /// Two devices without a name use the same number, and a file that was
+    /// rotated is given after the current one.
+    #[test]
+    fn directions_need_the_same_ends() {
+        let d = tempfile::tempdir().unwrap();
+        let line = |h: u32, t: &str| format!("Mar 02 2026 {h:02}:00:00: %ASA-6-{t}\n");
+        let built = "302013: Built outbound TCP connection 7 for outside:198.51.100.7/443 (198.51.100.7/443) to inside:192.0.2.10/51000 (192.0.2.10/51000)";
+        let end = "302014: Teardown TCP connection 7 for outside:198.51.100.7/443 to inside:192.0.2.10/51000 duration 0:01:00 bytes 10 TCP FINs";
+        let other = "302014: Teardown TCP connection 7 for outside:203.0.113.99/40000 to inside:192.0.2.50/3389 duration 0:01:00 bytes 10 TCP FINs";
+        let files: Vec<PathBuf> = [
+            ("asa.log", line(12, end)),
+            ("asa.log.1", line(10, built)),
+            ("b.log", line(11, other)),
+        ]
+        .map(|(n, s)| {
+            std::fs::write(d.path().join(n), s).unwrap();
+            d.path().join(n)
+        })
+        .to_vec();
+        let done = wait(&Conversion::netlog(files, d.path()))
+            .unwrap()
+            .remove(0);
+        let r = rows(&done.csv);
+        let src: Vec<&str> = r.iter().map(|r| &*r["SrcIp"]).collect();
+        assert_eq!(src, ["192.0.2.10", "203.0.113.99", "192.0.2.10"]);
+        assert!(r[1]["Fields"].contains("not in this log"));
+        assert!(!r[2]["Fields"].contains("Direction"));
+    }
+
+    #[test]
+    fn utf_16_and_a_last_accent() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("w.log");
+        let mut b = vec![0xFF, 0xFE];
+        let n = 5000;
+        for u in format!("{DENY} é😀\r\n").repeat(n).encode_utf16() {
+            b.extend(u.to_le_bytes());
+        }
+        std::fs::write(&log, b).unwrap();
+        assert!(is_log(&log));
+        let done = wait(&Conversion::netlog(vec![log.clone()], d.path()))
+            .unwrap()
+            .remove(0);
+        assert_eq!(done.events, n as u64);
+        for r in rows(&done.csv) {
+            assert_eq!(r["Raw"], format!("{DENY} é😀"));
+        }
+        // Latin-1, the last byte of a line.
+        let mut b = DENY.as_bytes().to_vec();
+        b.extend(b" Andr\xe9\n");
+        std::fs::write(&log, b).unwrap();
+        let done = wait(&Conversion::netlog(vec![log], d.path()))
+            .unwrap()
+            .remove(0);
+        assert!(rows(&done.csv)[0]["Raw"].ends_with(" André"));
+    }
+
+    /// Evidence that cannot be read does not hide the logs beside it.
+    #[test]
+    fn a_folder_with_a_damaged_file_opens_its_logs() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("case");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("asa.log"), format!("{DENY}\n")).unwrap();
+        std::fs::write(dir.join("x.evtx"), b"broken").unwrap();
+        let done = wait(&Conversion::start(vec![dir], d.path())).unwrap();
+        assert_eq!((done.len(), done[0].reader), (1, Reader::Netlog));
+        assert!(
+            done[0].warnings.iter().any(|w| w.contains("x.evtx")),
+            "{:?}",
+            done[0].warnings
+        );
+        // The copies are counted and cleared with the rest of the cache.
+        assert!(crate::settings::cache_size(d.path()) > 0);
+        crate::settings::evict_cache(d.path(), 0);
+        assert!(!done[0].csv.exists());
     }
 
     #[test]

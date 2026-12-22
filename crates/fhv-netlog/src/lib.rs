@@ -490,6 +490,75 @@ pub fn outcome(action: &str) -> &'static str {
     }
 }
 
+/// What a message says once the names in it are gone, in lower case: a user
+/// called `jfaillard` is no failure. `user` is the one already read.
+/// `LoginFailed` is given as two words.
+fn said(text: &str, user: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+    // Taking out `failed` would hide the verdict instead.
+    let known = [
+        "fail",
+        "success",
+        "succeeded",
+        "denied",
+        "reject",
+        "invalid",
+    ];
+    let user = Some(user).filter(|u| {
+        let low = u.to_ascii_lowercase();
+        !u.is_empty()
+            && !u.contains(char::is_whitespace)
+            && !known.iter().any(|w| {
+                low.strip_prefix(w)
+                    .is_some_and(|t| matches!(t, "" | "ed" | "ful" | "ure"))
+            })
+    });
+    let mut last: Option<char> = None;
+    let mut i = 0;
+    // The end of the last quoted text looked for: none follows it.
+    let mut unquoted = false;
+    while let Some(c) = text[i..].chars().next() {
+        let rest = &text[i..];
+        if let Some(u) = user
+            && edge(last)
+            && let Some(t) = rest.strip_prefix(u)
+            && edge(t.chars().next())
+        {
+            i += u.len();
+            last = Some(' ');
+            out.push(' ');
+            continue;
+        }
+        if c == '\'' && !unquoted && edge(last) {
+            match rest[1..].find('\'') {
+                Some(n) => {
+                    i += n + 2;
+                    last = Some(' ');
+                    out.push(' ');
+                    continue;
+                }
+                None => unquoted = true,
+            }
+        }
+        if c.is_uppercase() && last.is_some_and(char::is_lowercase) {
+            out.push(' ');
+        }
+        out.push(c.to_ascii_lowercase());
+        last = Some(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// True if one of `words` starts a word of `text` (as [`said`] gives it).
+fn has_word(text: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| {
+        text.match_indices(w)
+            .any(|(i, _)| !text[..i].ends_with(char::is_alphanumeric))
+    })
+}
+
 /// Which product wrote this line; `None` for anything else.
 pub fn detect(line: &str) -> Option<Product> {
     let has = |s: &str| line.contains(s);
@@ -570,6 +639,8 @@ pub fn sniff(head: &str) -> bool {
         .map(|l| l.trim_start_matches('\u{feff}').trim())
         // Windows Firewall starts with a few `#Name: value` lines.
         .filter(|l| !l.is_empty() && (!l.starts_with('#') || l.starts_with("#Software:")))
+        // `sep=;`: a CSV written for Excel.
+        .filter(|l| !is_separator_line(l))
         .take(101)
         .collect();
     // The last line may be cut by the end of `head`.
@@ -579,11 +650,24 @@ pub fn sniff(head: &str) -> bool {
     let Some(first) = lines.first() else {
         return false;
     };
-    if detect(first).is_none() && is_table_header(first) {
+    if first.starts_with('{') || detect(first).is_none() && is_table_header(first) {
         return false;
     }
     let known = lines.iter().filter(|l| detect(l).is_some()).count();
     known > 0 && known * 2 >= lines.len()
+}
+
+fn is_separator_line(l: &str) -> bool {
+    l.len() <= 6 && l.starts_with("sep=")
+}
+
+/// True if a file starts like a table or JSON made by another tool, whose
+/// cells may quote the lines of a firewall.
+pub fn is_export(head: &str) -> bool {
+    head.lines()
+        .map(|l| l.trim_start_matches('\u{feff}').trim())
+        .find(|l| !l.is_empty() && !is_separator_line(l))
+        .is_some_and(|l| l.starts_with('{') || is_table_header(l) && detect(l).is_none())
 }
 
 /// `Time,Host,Message`: names, no values.
@@ -591,12 +675,29 @@ fn is_table_header(l: &str) -> bool {
     let sep = [',', ';', '\t', '|'].into_iter().find(|c| l.contains(*c));
     let name = |s: &str| {
         let s = s.trim().trim_matches('"');
+        // `Time (UTC+01:00)`
+        let s = match s.split_once(" (") {
+            Some((n, unit)) if unit.ends_with(')') => n,
+            _ => s,
+        };
         s.len() <= 64
             && s.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '@' | '#'))
             && !s.contains(['=', ':', '<', '{'])
     };
     match sep {
-        Some(c) => l.split(c).all(name),
+        // An index without a name, a comma too many: one empty cell.
+        Some(c) => {
+            let cells: Vec<&str> = l.split(c).map(str::trim).collect();
+            let empty = cells
+                .iter()
+                .filter(|s| s.trim_matches('"').is_empty())
+                .count();
+            cells.len() > empty + 1
+                && empty <= 1
+                && cells
+                    .iter()
+                    .all(|s| s.trim_matches('"').is_empty() || name(s))
+        }
         None => name(l) && !l.contains(' '),
     }
 }

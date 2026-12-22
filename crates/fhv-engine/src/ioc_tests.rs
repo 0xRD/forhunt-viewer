@@ -453,3 +453,59 @@ proptest::proptest! {
         }
     }
 }
+
+#[test]
+fn international_hosts() {
+    has(
+        "see http://пример.рф/a and http://Bücher.example.com/",
+        &[
+            "URL http://xn--e1afmkfd.xn--p1ai/a",
+            "Domain xn--e1afmkfd.xn--p1ai",
+            "URL http://xn--bcher-kva.example.com",
+            "Domain xn--bcher-kva.example.com",
+        ],
+    );
+    // Vectors of RFC 3492, section 7.1.
+    for (u, p) in [
+        ("他们为什么不说中文", "ihqwcrb4cv8a8dqg056pqjye"),
+        (
+            "почемужеонинеговорятпорусски",
+            "b1abfaaepdrnnbgefbadotcwatmq2g4l",
+        ),
+        ("3年b組金八先生", "3b-ww4c5e180e575a65lsy2b"),
+    ] {
+        assert_eq!(punycode(u), p);
+    }
+}
+
+/// Time grows with the text, not with its square.
+#[test]
+fn long_text_stays_quick() {
+    let start = std::time::Instant::now();
+    for (head, bit) in [
+        ("", "ws://"),
+        ("http://a.example/", "]"),
+        ("", "http://a.example/]]]]]]]] "),
+        ("", "http://a.example/?u="),
+        ("", "a.example.com "),
+        ("", "1.2.3.4 http://b.example "),
+    ] {
+        let t = format!("{head}{}", bit.repeat(250_000 / bit.len()));
+        Extractor::default().cell(Hint::Host, &t, &mut |_, _| {});
+        eprintln!("{bit}: {:?}", start.elapsed());
+    }
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+#[test]
+fn urls_inside_urls() {
+    has(
+        "http://a.example.com/?u=http://b.example.com/x",
+        &[
+            "URL http://a.example.com/?u=http://b.example.com/x",
+            "URL http://b.example.com/x",
+            "Domain a.example.com",
+            "Domain b.example.com",
+        ],
+    );
+}

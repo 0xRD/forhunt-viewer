@@ -26,6 +26,9 @@ re! {
     BUILT = r"^Built (?:(inbound|outbound) )?(\S+) (?:state-bypass )?connection (\d+) (?:for|from) ([^\s(]+)(?: ?\(([^)]*)\))?(?:\((.*?)\))? to ([^\s(]+)(?: ?\(([^)]*)\))?(?:\((.*?)\))?(?: \((.*)\))?\s*$";
     TEARDOWN = r"^Teardown (\S+) (?:state-bypass )?connection (\d+) (?:for|from) ([^\s(]+)(?:\((.*?)\))?(?: (\S+))? to ([^\s(]+)(?:\((.*?)\))?(?: (\S+))? duration\s+(\S+)(?: bytes (\d+))?(?: (.*))?$";
     ICMP = r"^(Built|Teardown) (?:(inbound|outbound) )?ICMP connection (?:\d+ )?for faddr ([^\s(]+)(?:\((.*?)\))? gaddr ([^\s(]+) laddr ([^\s(]+)";
+    ICMP_ID = r"ICMP connection (\d+) for";
+    SHUNNED = r"^Shunned packet: ([^\s(]+) ==> ([^\s(]+)(?: on interface (\S+))?";
+    SHUN_LIST = r"\bhost ([0-9a-fA-F.:]+)";
     ACL = r"access-list (.+?) (permitted|denied|est-allowed) (\S+) (?:for user '?(.+?)'? )?([^\s(]+)\((\d+)\)(?:\((.*?)\))? -> ([^\s(]+)\((\d+)\)";
     DENY = r"(?i)\bDeny (?:(?:inbound|outbound) )?(?:protocol )?(\S+) (?:connection )?src ([^\s(]+)(?:\(([^)]*)\))? dst ([^\s(]+)(?:\(([^)]*)\))?";
     BY_ACL = r#"access-group "([^"]*)""#;
@@ -34,7 +37,8 @@ re! {
     URL = r"^(?:(\S+)@)?(\S+) Accessed (?:JAVA )?URL (\S+?):((?:[a-z]+://|/).*)$";
     URL_DENIED = r"^Access denied URL (\S+) SRC (\S+) DEST (\S+)";
     TO_BOX = r"^(TCP|UDP|ICMP|\S+) (?:access (permitted|denied)(?: by ACL)?|request (discarded)) from (\S+) to (\S+)";
-    FROM_TO = r"(?i)(?:\bfrom|\bfor|\bsrc|\bbetween) (?:laddr )?\(?([^\s(),]+)\)?(?: ?\([^)]*\))?(?: on interface \S+)? (?:to|dst|and) ([^\s(),]+)";
+    FROM_TO = r"(?i)(?:\bfrom|\bclient|\bfor|\bsrc|\bbetween) (?:laddr )?\(?([^\s(),]+)\)?(?: ?\([^)]*\))?(?: on interface \S+)? (?:to|dst|dest|and) ([^\s(),]+)";
+    AUTH_USER = r"for (?:admin )?user (\S+) from ([0-9a-fA-F.:]+[0-9a-fA-F])";
     FROM = r"(?i)(?:\bfrom|\bUser IP ?=|\blocal-host|^Begin configuration:|\bIP address:|\bsrc) \(?([^\s(),]+)";
     PROTO = r"(?i)\b(tcp|udp|icmp|gre|esp|igmp|ospf|sctp)\b";
     ON_IF = r"on interface (\S+)";
@@ -50,9 +54,15 @@ re! {
     SESSION_END = r"Session Type: ([^,]*), Duration: (.*?), Bytes xmt: (\d+), Bytes rcv: (\d+), Reason: (.*)$";
 }
 
+/// The message tag, unless it is text inside another device's value.
+fn tag(line: &str) -> Option<Captures<'_>> {
+    let c = TAG.captures(line)?;
+    text::leads(line, c.get(0)?.start()).then_some(c)
+}
+
 pub fn detect(line: &str) -> Option<Product> {
     if line.contains('%')
-        && let Some(c) = TAG.captures(line)
+        && let Some(c) = tag(line)
     {
         return Some(match &c[1] {
             "FTD" | "NGIPS" => Product::CiscoFtd,
@@ -143,7 +153,7 @@ fn identity(s: &str) -> &str {
 }
 
 pub fn asa(p: Product, line: &str, h: &Header) -> Option<Record> {
-    let c = TAG.captures(line)?;
+    let c = tag(line)?;
     let mut r = Record::new(p, h);
     // `May  5 17:51:17 dev01: %FTD-...`: a host, not a program.
     if !r.has(F::Computer) {
@@ -179,14 +189,15 @@ fn class(id: u32) -> (&'static str, &'static str) {
     let out = match id {
         106_001 | 106_002 | 106_006..=106_007 | 106_010..=106_018 | 106_020..=106_023 => "blocked",
         313_001 | 313_004 | 313_005 | 313_008 | 313_009 | 710_003 | 710_005 | 304_002 => "blocked",
-        338_005..=338_008 | 338_203 | 338_204 | 322_001 | 402_117 | 419_002 => "blocked",
+        338_005..=338_008 | 401_004 | 338_203 | 338_204 | 322_001 | 402_117 | 419_002 => "blocked",
+        338_001..=338_004 | 338_201 | 338_202 => "allowed",
         302_013..=302_016 | 302_020 | 302_021 | 302_303 | 302_304 | 304_001 | 710_002 => "allowed",
         113_004 | 113_008 | 113_012 | 113_039 | 605_005 | 611_101 | 716_001 | 716_038 => "success",
         722_022 | 722_051 | 713_119 | 713_120 | 751_025 | 750_006 | 725_002 => "success",
         113_005..=113_007 | 113_015 | 113_016 | 113_017 | 113_021 | 113_029..=113_038 => "failure",
         605_004 | 611_102 | 716_039 | 308_001 | 725_014 | 750_003 | 751_011 | 109_006 => "failure",
         109_005 | 109_007 => "success",
-        109_008 | 109_025 => "failure",
+        109_008 | 109_025 | 109_033 | 109_034 | 713_167 => "failure",
         _ => "",
     };
     let cat = match id {
@@ -274,6 +285,38 @@ fn sentence(r: &mut Record, id: u32, msg: &str) {
                 if m(&c, 2) == "outbound" {
                     r.swap_ends();
                 }
+                // Closing lines name no direction, and few have a number:
+                // the ends are then in the order written.
+                let conn = ICMP_ID.captures(msg).and_then(|c| c[1].parse().ok());
+                r.conn = match (id, m(&c, 2), conn) {
+                    (302_020, way @ ("inbound" | "outbound"), Some(n)) => {
+                        Some(Conn::Built(n, way == "outbound"))
+                    }
+                    (302_021, "", n) => Some(Conn::Teardown(n.unwrap_or(u64::MAX))),
+                    _ => None,
+                };
+                return;
+            }
+        }
+        401_004 => {
+            if let Some(c) = SHUNNED.captures(msg) {
+                r.set(F::Action, "shunned");
+                r.src(&c[1]);
+                r.dst(&c[2]);
+                r.set(F::SrcZone, m(&c, 3));
+                return;
+            }
+        }
+        733_102 | 733_103 => {
+            if let Some(c) = SHUN_LIST.captures(msg) {
+                r.set(F::SrcIp, &c[1]);
+                return;
+            }
+        }
+        109_033 | 109_034 => {
+            if let Some(c) = AUTH_USER.captures(msg) {
+                r.set(F::User, &c[1]);
+                r.src(&c[2]);
                 return;
             }
         }
@@ -405,7 +448,10 @@ fn generic(r: &mut Record, msg: &str) {
         is_ip(a) || !p.is_empty()
     };
     if !r.has(F::SrcIp) {
-        if let Some(c) = FROM_TO.captures(msg).filter(|c| end(&c[1]) && end(&c[2])) {
+        if let Some(c) = FROM_TO
+            .captures(msg)
+            .filter(|c| end(&c[1]) && end(c[2].trim_end_matches('.')))
+        {
             r.src(&c[1]);
             r.dst(c[2].trim_end_matches('.'));
             if let Some(p) = PROTO.captures(msg) {
@@ -542,20 +588,26 @@ pub fn meraki(line: &str, h: &Header) -> Option<Record> {
         r.set(F::Url, url);
     } else if let Some(t) = tail.strip_prefix("message: ") {
         r.set(F::Message, t);
-    } else if let Some(t) = tail.strip_prefix("pattern: ") {
+    }
+    // `pattern: allow all`, or `pattern="deny (dst ...)"` since MX 18.101.
+    let quoted = take(&mut kv, "pattern");
+    if let Some(t) = tail.strip_prefix("pattern: ").or(quoted.as_deref()) {
         r.set(F::Rule, t);
-        // `allow all`, or `0 tcp && ...` / `1 all`: 0 denies, 1 allows.
-        let v = match t.split(' ').next().unwrap_or("") {
-            "1" | "allow" => "allow",
-            "0" | "deny" => "deny",
-            _ => "",
-        };
-        r.or(F::Action, v);
+        // `1 all`, `0 tcp && ...`: what the digit means is not documented,
+        // so these give no outcome.
+        if let Some(v @ ("allow" | "deny")) = t.split(' ').next() {
+            r.or(F::Action, v);
+        }
     }
     for (ip, port, k) in [(F::SrcIp, F::SrcPort, "src"), (F::DstIp, F::DstPort, "dst")] {
         if let Some(v) = take(&mut kv, k) {
             r.addr(ip, port, &v);
         }
+    }
+    // One port, of the address that was translated.
+    if let Some(p) = take(&mut kv, "translated_port") {
+        let dst = !crate::peek(&kv, "translated_dst_ip").is_empty();
+        r.set(if dst { F::NatDstPort } else { F::NatSrcPort }, &p);
     }
     r.map(
         &mut kv,
@@ -565,7 +617,6 @@ pub fn meraki(line: &str, h: &Header) -> Option<Record> {
             (F::Protocol, &["protocol"]),
             (F::NatSrcIp, &["translated_src_ip"]),
             (F::NatDstIp, &["translated_dst_ip"]),
-            (F::NatSrcPort, &["translated_port"]),
             (F::Threat, &["signature", "name"]),
             (F::Url, &["url"]),
             (F::User, &["user_id", "user", "identity"]),
@@ -588,8 +639,8 @@ pub fn meraki(line: &str, h: &Header) -> Option<Record> {
     r.set(F::Category, cat);
     match kind {
         "events" => events(&mut r, head, peek_type(&kv).to_string()),
-        "security_event" => {
-            if let Some(d) = take(&mut kv, "decision") {
+        "security_event" | "ids-alerts" | "security_filtering_file_scanned" => {
+            if let Some(d) = take(&mut kv, "decision").or_else(|| take(&mut kv, "action")) {
                 r.set(F::Outcome, crate::outcome(&d));
                 r.set(F::Action, &d);
             }

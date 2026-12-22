@@ -286,9 +286,14 @@ fn cache_files(dir: &std::path::Path) -> Vec<(PathBuf, u64, std::time::SystemTim
     for sub in ["index", "transcoded"] {
         files_in(&dir.join(sub), &mut out);
     }
-    // CSVs written by forhunt: forhunt/<key>/<name>.csv (D-033).
-    if let Ok(rd) = std::fs::read_dir(dir.join("forhunt")) {
-        for e in rd.flatten() {
+    // Converted evidence and firewall logs: <sub>/<key>/<name>.csv (D-033,
+    // D-124).
+    for sub in ["forhunt", "netlog"] {
+        for e in std::fs::read_dir(dir.join(sub))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             files_in(&e.path(), &mut out);
         }
     }

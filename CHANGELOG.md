@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 (2026-12-22)
 
 - **Firewall and VPN logs (beta)** open directly: Palo Alto, Fortinet, Cisco (ASA,
   FTD, Meraki), Check Point, Juniper, Sophos, SonicWall, Stormshield,
@@ -12,6 +12,13 @@
 - The start page lists the supported vendors. This is a beta: if a log is read
   wrong or not at all, [open an issue](https://github.com/0xRD/forhunt-viewer/issues/new)
   with the vendor, the version and an anonymised line.
+- International domain names in the IOCs tab are listed as the DNS has them
+  (`xn--e1afmkfd.xn--p1ai`), the form lists and lookups use.
+
+Fixed:
+
+- The IOCs tab could take minutes on a cell holding a very long text made of
+  URLs or brackets.
 
 ## 0.11.0 (2026-12-21)
 

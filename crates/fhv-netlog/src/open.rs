@@ -16,12 +16,19 @@ macro_rules! re {
 
 re! {
     WINDOWS = r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d (ALLOW|DROP|OPEN|CLOSE|OPEN-INBOUND|INFO-EVENTS-LOST) (\S+) (\S+) (\S+) (\S+) (\S+) (\S+)";
-    // OpenVPN's own log file has no program name: its set phrases instead.
-    OVPN = r"(?:Peer Connection Initiated|MULTI: |TLS: |TLS Error|TLS Auth Error|VERIFY (?:OK|ERROR|EKU|KU)|peer info: |Control Channel: |Data Channel|PUSH: |SENT CONTROL|OPTIONS IMPORT|Initialization Sequence Completed|AUTH_FAILED|SIGTERM\[|SIGUSR1\[|SIGHUP\[|OpenVPN \d|Inactivity timeout|Connection reset, restarting|PLUGIN_|IFCONFIG POOL|ROUTE_GATEWAY|net_(?:route|addr|iface)_|Socket Buffers: |Timers: ping|(?:TCP|UDP)v[46]\S* link (?:local|remote)|\[AF_INET6?\])";
+    // OpenVPN's own log file has no program name: its set phrases instead,
+    // whole enough to be nobody else's...
+    OVPN = r"(?:Peer Connection Initiated with|MULTI: (?:multi_|Learn: |primary virtual|new |bad |Outgoing|TCP |Connection from)|MULTI_sva: |TLS: (?:Initial packet from|Username/Password|new session|soft reset|tls_)|TLS Error: (?:TLS |cannot locate|incoming packet|Unroutable|reading acknowledge|local/remote|client->client)|TLS Auth Error: |VERIFY (?:OK: depth|ERROR: depth|(?:EKU|KU) (?:OK|ERROR))|peer info: IV_|Control Channel(?::|MTU| Authentication:) |Data Channel(?:: (?:using|cipher)| (?:Encrypt|Decrypt|MTU))|PUSH: Received control message|SENT CONTROL \[|OPTIONS IMPORT: |Initialization Sequence Completed|AUTH: Received control message|SIG(?:TERM|USR1|HUP|INT)\[(?:soft|hard)|OpenVPN \d\.\d\S* \S*(?:-linux|-w64|-pc|-freebsd|Windows|\[)|Inactivity timeout \(--|Connection reset, restarting \[|PLUGIN_(?:AUTH|CALL|INIT|CLOSE)|IFCONFIG POOL|ROUTE_GATEWAY |net_(?:route|addr|iface)_|Socket Buffers: R=|Timers: ping|(?:TCP|UDP)v[46]\S* link (?:local|remote)|\[AF_INET6?\])";
+    // ... or a weaker one after the address of the peer.
+    OVPN_WEAK = r"(?:^| )(?:[^\s/]+/)?(\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]*:[0-9a-fA-F:.]+?):\d+ (?:MULTI: |TLS: |TLS Error|TLS Auth Error|VERIFY |peer info: |Control Channel|Data Channel|PUSH: |AUTH_FAILED|Inactivity timeout|Connection reset|SIG[A-Z0-9]+\[)";
+    // (what is quick to look for in it)
+    OVPN_WORD = r"MULTI: |TLS|VERIFY |peer info: |Control Channel|Data Channel|PUSH: |AUTH_FAILED|Inactivity timeout|Connection reset|SIG[A-Z0-9]+\[";
     OVPN_PEER = r"^(?:us=\d+ )?(?:([^\s/]+)/)?(\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]*:[0-9a-fA-F:.]+?):(\d+) (.*)$";
     OVPN_AF = r"\[AF_INET6?\](?:::ffff:)?([0-9a-fA-F.:]+):(\d+)";
     OVPN_USER = r"(?:[Uu]sername '([^']+)'|authentication succeeded for username '([^']+)'|user '([^']+)'|^\[([^\]]+)\] Peer Connection Initiated)";
     OVPN_POOL = r"(?:MULTI: Learn: |primary virtual IP for \S+: |MULTI_sva: pool returned IPv4=)([0-9.]+)";
+    OVPN_ADDRESS = r"\baddress '([0-9a-fA-F.:\[\]]+)'";
+    SWAN_USER = r"\bauthentication of '([^']+)'( \(myself\))?";
     SWAN = r"(?:from|between|===?|\.\.\.) ?([0-9a-fA-F.:]+)\[(\d+)\] (?:to|and) ([0-9a-fA-F.:]+)\[(\d+)\]";
     SWAN_PEER = r"established between ([0-9a-fA-F.:]+)\[([^\]]*)\]\.\.\.([0-9a-fA-F.:]+)\[([^\]]*)\]";
     WEB_LOGIN = r"(?i)(success|fail|error).*?user '([^']*)' from:? ([0-9a-fA-F.:]+)";
@@ -53,7 +60,12 @@ pub fn detect(line: &str) -> Option<Product> {
     if h.prog.starts_with("charon") || h.prog == "ipsec" {
         return Some(Product::StrongSwan);
     }
-    (h.stamp.is_some() && OVPN.is_match(line)).then_some(Product::OpenVpn)
+    (h.stamp.is_some() && (OVPN.is_match(line) || weak(line))).then_some(Product::OpenVpn)
+}
+
+fn weak(line: &str) -> bool {
+    // `08:00:00` looks like an address and a port.
+    OVPN_WORD.is_match(line) && OVPN_WEAK.captures(line).is_some_and(|c| is_ip(&c[1]))
 }
 
 /// pfSense and OPNsense `filterlog`: values by position.
@@ -160,7 +172,11 @@ pub fn netfilter(line: &str, h: &Header) -> Option<Record> {
     };
     r.set(F::Action, action);
     let mut flags = Vec::new();
-    for w in line[at..].split_whitespace() {
+    // An ICMP error quotes the packet it is about, with its own addresses and
+    // ports, in brackets.
+    let (packet, quoted) = line[at..].split_once(" [").unwrap_or((&line[at..], ""));
+    r.more("Quoted", quoted.trim_end().trim_end_matches(']'));
+    for w in packet.split_whitespace() {
         let Some((k, v)) = w.split_once('=') else {
             flags.push(w);
             continue;
@@ -220,8 +236,18 @@ pub fn openvpn(h: &Header) -> Option<Record> {
     if let Some(c) = OVPN_POOL.captures(&text) {
         r.more("AssignedIp", &c[1]);
     }
+    // pfSense: `openvpn server 'a' user 'bob' address '192.0.2.1:5' - connected`.
+    if !r.has(F::SrcIp)
+        && let Some(c) = OVPN_ADDRESS.captures(&text)
+        && let (a, p) = crate::split_addr(&c[1])
+        && is_ip(a)
+    {
+        r.set(F::SrcIp, a);
+        r.set(F::SrcPort, p);
+    }
     let has = |w: &[&str]| w.iter().any(|w| text.contains(w));
     if has(&[
+        "' could not authenticate",
         "AUTH_FAILED",
         "TLS Auth Error",
         "VERIFY ERROR",
@@ -234,7 +260,10 @@ pub fn openvpn(h: &Header) -> Option<Record> {
         "Peer Connection Initiated",
         "authentication succeeded",
         "Initialization Sequence Completed",
-    ]) {
+        "' - connected",
+    ]) || text.starts_with("user '")
+        && text.trim_end_matches('.').ends_with("' authenticated")
+    {
         r.set(F::Outcome, "success");
     }
     Some(r)
@@ -274,11 +303,15 @@ pub fn strongswan(h: &Header) -> Option<Record> {
             r.set(f, &c[i]);
         }
     }
+    if let Some(c) = SWAN_USER.captures(msg).filter(|c| c.get(2).is_none()) {
+        r.or(F::User, &c[1]);
+    }
     if msg.contains(" established ") {
         r.set(F::Outcome, "success");
     } else if msg.contains("AUTH_FAILED")
         || msg.contains("AUTHENTICATION_FAILED")
-        || msg.contains("authentication of") && msg.contains("failed")
+        || msg.contains("authentication of")
+            && crate::has_word(&crate::said(msg, r.get(F::User)), &["failed"])
     {
         r.set(F::Outcome, "failure");
     }
