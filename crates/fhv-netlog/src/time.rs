@@ -316,7 +316,7 @@ pub fn month_first(s: &str) -> Option<(Stamp, &str)> {
         let mut t = Cur(c.0);
         if t.spaces()
             && let Some(v) = t.num(4, 4).filter(|v| (1980..2100).contains(v))
-            && (t.0.is_empty() || t.0.starts_with([' ', ':']))
+            && (t.0.is_empty() || t.0.starts_with([' ', ':', ']']))
         {
             y = Some(v);
             c = t;
@@ -327,7 +327,23 @@ pub fn month_first(s: &str) -> Option<(Stamp, &str)> {
     Some((st, c.0))
 }
 
-/// Any of the above.
+/// `02/Mar/2026:10:15:30 +0100`, as web servers write it, with an optional
+/// fraction.
+pub fn clf(s: &str) -> Option<(Stamp, &str)> {
+    let mut c = Cur(s);
+    let d = c.num(2, 2)? as u32;
+    c.any(&['/'])?;
+    let m = c.month()?;
+    c.any(&['/'])?;
+    let y = c.num(4, 4)?;
+    c.any(&[':'])?;
+    let tod = c.tod()?;
+    let mut st = stamp(Some(y), m, d, tod)?;
+    st.offset = c.zone();
+    Some((st, c.0))
+}
+
+/// ISO or month first.
 pub fn any(s: &str) -> Option<(Stamp, &str)> {
     iso(s).or_else(|| month_first(s))
 }

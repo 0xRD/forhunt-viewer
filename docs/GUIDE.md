@@ -461,6 +461,40 @@ cloud logs and one table for the others.
   audit export then opens as the CSV it is).
 - Limit: one record can have 256 MB.
 
+### Web server and proxy logs
+
+**Beta**, like the firewall logs, and read the same way: recognised by content,
+one timeline for the files opened together, every line a row, the original in
+`Raw`. The [supported servers](../README.md#supported-web-servers-and-proxies-beta)
+fill the firewall columns, plus:
+
+- **`Method`, `Status`, `Host`, `Url`, `UserAgent`, `Referer`**. `Host` is the
+  site asked for. `BytesReceived` is what the client received, `Duration` is in
+  seconds. The rest (IIS substatus, HAProxy timers and termination state,
+  Squid hierarchy) is in `Fields`.
+- **`Outcome`** follows the status: allowed below 400, blocked for 403 and for
+  what Squid denied, failure for a 401 or 407 that names a user. Other errors
+  leave it empty. Failed logins in the Apache and Nginx error logs are
+  `Category = auth AND Outcome = failure`; ModSecurity alerts are
+  `Category = threat`.
+- **`Product`** is `Apache / Nginx` for access logs: both write the same format,
+  and so do lighttpd, Tomcat and others. Their error logs differ, and are named.
+- **`SrcIp` is who connected to the server**: behind a load balancer, that is
+  the load balancer. An `X-Forwarded-For` the log holds is in `Fields`; clients
+  can forge it. A client logged by name instead of address is there as `SrcHost`.
+- **The client writes much of these lines**: URL, user agent, referrer, host.
+  Error logs do not always escape them. When an Nginx line names several
+  clients, `Fields` has a `ClientNote`: check `Raw`.
+- **IIS** columns are those of the `#Fields` line, also when they change within
+  the file. A line that does not have as many values is kept unread, not
+  shifted. Lines cut out of their file are read if they have IIS's default
+  columns. The `+` IIS writes for spaces are spaces again in `UserAgent` only.
+- **Times**: IIS and W3C logs are in UTC, access logs give their zone. Error logs
+  and HAProxy do not (`TimeNote`). HAProxy and access logs give the time the
+  request arrived, Squid the time it ended.
+- Not read: custom formats that move the client, the time or the request from
+  their usual place.
+
 ### Limits
 
 - Line endings: LF and CRLF. Files with old Mac line endings (CR only) are

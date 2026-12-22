@@ -39,7 +39,7 @@ pub fn is_evidence(path: &Path) -> bool {
 pub enum Reader {
     /// Windows evidence.
     Forhunt,
-    /// Firewall and VPN logs (`netlog.rs`).
+    /// Firewall, VPN, web server and proxy logs (`netlog.rs`).
     Netlog,
     /// Microsoft 365, Entra ID, CloudTrail (`jsonlog.rs`).
     Cloud,
@@ -74,13 +74,13 @@ pub struct Conversion {
 
 impl Conversion {
     /// Starts converting `inputs` (files and folders, opened together as
-    /// one timeline) into a CSV under `cache/forhunt/`. Firewall and VPN
+    /// one timeline) into a CSV under `cache/forhunt/`. Firewall and web
     /// logs inside the folders become a second one.
     pub fn start(inputs: Vec<PathBuf>, cache: &Path) -> Conversion {
         Conversion::spawn(Reader::Forhunt, inputs, cache)
     }
 
-    /// Starts converting firewall and VPN logs into one CSV under
+    /// Starts converting firewall, VPN, web and proxy logs into one CSV under
     /// `cache/netlog/`.
     pub fn netlog(inputs: Vec<PathBuf>, cache: &Path) -> Conversion {
         Conversion::spawn(Reader::Netlog, inputs, cache)
@@ -179,7 +179,7 @@ fn run_json(
     crate::jsonlog::run(inputs, cloud, &cache.join("jsonlog"), label, job)
 }
 
-/// forhunt's evidence, then the firewall, cloud and JSON logs of the
+/// forhunt's evidence, then the firewall, web, cloud and JSON logs of the
 /// folders. A folder holding only one of them is no error.
 fn run_evidence(
     inputs: &[PathBuf],
@@ -214,7 +214,7 @@ fn run_evidence(
 }
 
 const NOTHING: &str =
-    "no event log, NTFS, prefetch, registry, mail file, firewall or cloud log found";
+    "no event log, NTFS, prefetch, registry, mail file, firewall, web or cloud log found";
 
 /// A file of this conversion alone, inside `dir`: the same evidence may be
 /// converting twice at once (dropped again while the first parse runs).

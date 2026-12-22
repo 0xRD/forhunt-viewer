@@ -2,6 +2,11 @@
 
 ## 0.13.0 (unreleased)
 
+- **Web server and proxy logs (beta)** open directly: IIS (W3C with any choice of
+  fields, HTTPERR, FTP), Apache and Nginx (access and error logs, ModSecurity),
+  HAProxy and Squid. They share the columns of the firewall logs, with `Method`,
+  `Status`, `Host`, `UserAgent` and `Referer` added, so an attack can be followed
+  from the firewall to the web server in one timeline.
 - **JSON and cloud logs (beta)** open directly. Microsoft 365 (Unified Audit
   Log, also the CSV exports of Purview and PowerShell), Entra ID sign-in and
   audit logs, and AWS CloudTrail make one timeline with common columns. Any
