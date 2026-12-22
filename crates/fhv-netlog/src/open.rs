@@ -31,16 +31,40 @@ re! {
     SWAN_USER = r"\bauthentication of '([^']+)'( \(myself\))?";
     SWAN = r"(?:from|between|===?|\.\.\.) ?([0-9a-fA-F.:]+)\[(\d+)\] (?:to|and) ([0-9a-fA-F.:]+)\[(\d+)\]";
     SWAN_PEER = r"established between ([0-9a-fA-F.:]+)\[([^\]]*)\]\.\.\.([0-9a-fA-F.:]+)\[([^\]]*)\]";
-    WEB_LOGIN = r"(?i)(success|fail|error).*?user '([^']*)' from:? ([0-9a-fA-F.:]+)";
+    WEB_LOGIN = r"(?i)(success|fail|error).*?user '(.*)' from:? ([0-9a-fA-F.:]+)";
+    // `with EAP`, `with RSA_EMSA_PKCS1_SHA2_256`, `with pre-shared key`
+    SWAN_EAP = r"^EAP method \S+ failed for peer ([0-9a-fA-F.:]+[0-9a-fA-F])";
 }
 
 /// Netfilter's packet description, whatever its prefix.
 pub fn is_netfilter(line: &str) -> bool {
-    line.contains("IN=")
+    let Some(at) = line.find("IN=") else {
+        return false;
+    };
+    // Only the rule's prefix (29 characters at most) and the kernel's uptime
+    // come before; not another device's message, whose user name says all this.
+    let body = text::header(line).body;
+    let from = (body.as_ptr() as usize).saturating_sub(line.as_ptr() as usize);
+    let prefix = line.get(from..at).unwrap_or("");
+    prefix.len() <= 128
+        && !prefix.contains(['"', '\''])
+        && prefix.bytes().filter(|c| *c == b',').count() < 4
         && line.contains(" OUT=")
         && line.contains("SRC=")
         && line.contains("DST=")
         && line.contains("PROTO=")
+}
+
+/// OpenVPN and strongSwan, by the program's name in the syslog header.
+pub fn by_program(line: &str) -> Option<Product> {
+    let prog = text::header(line).prog;
+    if prog.starts_with("openvpn") || prog.starts_with("ovpn") {
+        Some(Product::OpenVpn)
+    } else if prog.starts_with("charon") || prog == "ipsec" {
+        Some(Product::StrongSwan)
+    } else {
+        None
+    }
 }
 
 pub fn detect(line: &str) -> Option<Product> {
@@ -54,11 +78,8 @@ pub fn detect(line: &str) -> Option<Product> {
     if h.prog.ends_with("php-fpm") && WEB_LOGIN.is_match(h.body) {
         return Some(Product::PfSense);
     }
-    if h.prog.starts_with("openvpn") || h.prog.starts_with("ovpn") {
-        return Some(Product::OpenVpn);
-    }
-    if h.prog.starts_with("charon") || h.prog == "ipsec" {
-        return Some(Product::StrongSwan);
+    if let Some(p) = by_program(line) {
+        return Some(p);
     }
     (h.stamp.is_some() && (OVPN.is_match(line) || weak(line))).then_some(Product::OpenVpn)
 }
@@ -306,12 +327,18 @@ pub fn strongswan(h: &Header) -> Option<Record> {
     if let Some(c) = SWAN_USER.captures(msg).filter(|c| c.get(2).is_none()) {
         r.or(F::User, &c[1]);
     }
-    if msg.contains(" established ") {
+    let auth = msg.contains("authentication of") && !msg.contains("' (myself)");
+    let said = crate::said(msg, r.get(F::User));
+    if let Some(c) = SWAN_EAP.captures(msg) {
+        r.set(F::SrcIp, &c[1]);
+        r.set(F::Outcome, "failure");
+    } else if msg.contains(" established ")
+        || auth && said.trim_end().ends_with(" successful") && !said.contains("fail")
+    {
         r.set(F::Outcome, "success");
     } else if msg.contains("AUTH_FAILED")
         || msg.contains("AUTHENTICATION_FAILED")
-        || msg.contains("authentication of")
-            && crate::has_word(&crate::said(msg, r.get(F::User)), &["failed"])
+        || msg.contains("authentication of") && crate::has_word(&said, &["failed"])
     {
         r.set(F::Outcome, "failure");
     }

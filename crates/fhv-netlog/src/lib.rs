@@ -21,6 +21,9 @@ pub mod time;
 mod web;
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use text::{Header, Pairs};
 use time::Stamp;
@@ -586,8 +589,19 @@ fn said(text: &str, user: &str) -> String {
         last = Some(c);
         i += c.len_utf8();
     }
+    // `was not successful`, `without success`: a failure, said otherwise.
+    if ["not", "n't", "without", "never"]
+        .iter()
+        .any(|w| out.contains(w))
+    {
+        return NEGATED.replace_all(&out, "failed").into_owned();
+    }
     out
 }
+
+static NEGATED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:\b(?:not|cannot|without|never)|n't)(?: (?:be|been|yet|fully|any|a|was|were))* (?:succe\w*|accepted|allowed|permitted|authori[sz]ed|authenticated|established|logged in)\b").unwrap()
+});
 
 /// True if one of `words` starts a word of `text` (as [`said`] gives it).
 fn has_word(text: &str, words: &[&str]) -> bool {
@@ -625,6 +639,13 @@ fn detect_network(line: &str) -> Option<Product> {
     let has = |s: &str| line.contains(s);
     if has("|") && (text::cef(line).is_some() || text::leef(line).is_some()) {
         return Some(syslogs::cef_product(line));
+    }
+    // The program that speaks names itself: whatever a user name in its
+    // message looks like.
+    if (has("openvpn") || has("charon"))
+        && let Some(p @ (Product::OpenVpn | Product::StrongSwan)) = open::by_program(line)
+    {
+        return Some(p);
     }
     if let Some(p) = cisco::detect(line) {
         return Some(p);
@@ -726,7 +747,8 @@ pub fn sniff(head: &str) -> bool {
         }
         // IIS and the Windows firewall start with a few `#Name: value`
         // lines.
-        if l.starts_with('#') {
+        // (`#,Time,Message` is the header of a table.)
+        if l.starts_with('#') && !(is_table_header(l) && !l.starts_with("# ")) {
             layout.directive(l);
             if !l.starts_with("#Software:") || detect(l).is_none() {
                 continue;

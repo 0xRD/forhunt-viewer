@@ -318,12 +318,15 @@ fn sonicwall(r: &mut Record, kv: &mut Pairs) {
     let msg = r.get(F::Message).to_ascii_lowercase();
     let has = |w: &[&str]| w.iter().any(|w| msg.contains(w));
     let login = has(&["login", "logged", "authentication"]);
+    // Not the words of a user name.
+    let said = crate::said(r.get(F::Message), r.get(F::User));
+    let has_word = |w: &[&str]| crate::has_word(&said, w);
     let out = match (r.get(F::MsgId), login) {
         // Connection opened, closed.
         ("98" | "537", _) => "allowed",
-        (_, true) if has(&["denied", "fail", "incorrect", "invalid", "not allowed"]) => "failure",
-        (_, true) if has(&["success", "allowed", "logged in"]) => "success",
-        _ if has(&["dropped", "blocked", "denied", "rejected"]) => "blocked",
+        (_, true) if has_word(&["denied", "fail", "incorrect", "invalid", "unsucce"]) => "failure",
+        (_, true) if has_word(&["success", "allowed", "logged in"]) => "success",
+        _ if has_word(&["dropped", "blocked", "denied", "rejected"]) => "blocked",
         _ => "",
     };
     r.or(F::Outcome, outcome(r.get(F::Action)).to_string().as_str());
@@ -583,14 +586,15 @@ fn stormshield(r: &mut Record, kv: &mut Pairs) {
         _ => "system",
     };
     r.set(F::Category, cat);
-    let msg = r.get(F::Message).to_ascii_lowercase();
+    let msg = crate::said(r.get(F::Message), r.get(F::User));
+    let has = |w: &[&str]| crate::has_word(&msg, w);
     if matches!(&*kind, "auth" | "xvpn" | "vpn" | "server") {
         // `error=0` is success; the message says so otherwise.
         let err = peek(kv, "error");
         let bad = ["fail", "invalid", "refused", "denied", "error", "bad "];
-        if (!err.is_empty() && err != "0") || bad.iter().any(|w| msg.contains(w)) {
+        if (!err.is_empty() && err != "0") || has(&bad) {
             r.or(F::Outcome, "failure");
-        } else if err == "0" || msg.contains("success") || msg.contains("established") {
+        } else if err == "0" || has(&["success", "established"]) {
             r.or(F::Outcome, "success");
         }
     }

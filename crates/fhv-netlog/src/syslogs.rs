@@ -216,7 +216,8 @@ pub fn cef(p: Product, line: &str, h: &Header) -> Option<Record> {
     let at = ["rt", "devTime", "end", "start", "deviceCustomDate1"];
     for k in at {
         let v = peek(&kv, k);
-        if let Some(s) = time::epoch(v).or_else(|| time::any(v).map(|(s, _)| s)) {
+        if let Some(s) = time::epoch(v).or_else(|| time::any(v).map(|(s, t)| time::half_day(s, t)))
+        {
             // Without a zone, no better than a syslog header with one.
             if r.stamp
                 .is_none_or(|h| h.offset.is_none() || s.offset.is_some())
@@ -262,6 +263,15 @@ pub fn cef(p: Product, line: &str, h: &Header) -> Option<Record> {
             r.or(F::LogType, &e.name);
         }
         Product::PanOs => {
+            // PAN-OS's own CEF counts from the firewall: `in=$bytes_sent
+            // out=$bytes_received`. (Strata Logging Service, another
+            // product name, does the reverse.)
+            if e.product.eq_ignore_ascii_case("PAN-OS") && !e.name.is_empty() {
+                r.map(
+                    &mut kv,
+                    &[(F::BytesSent, &["in"]), (F::BytesReceived, &["out"])],
+                );
+            }
             if let Some(u) = labelled(&mut kv, &["Rule", "Rule Name"]) {
                 r.set(F::Rule, &u);
             }
@@ -328,6 +338,11 @@ pub fn cef(p: Product, line: &str, h: &Header) -> Option<Record> {
     if p == Product::SonicWall && matches!(&*e.id, "98" | "537") {
         r.or(F::Outcome, "allowed");
     }
+    // CEF's own key for it: `outcome=failure`.
+    r.or(
+        F::Outcome,
+        outcome(peek(&kv, "outcome").trim_start_matches('/')),
+    );
     let words = format!("{} {} {}", e.name, e.id, r.get(F::Message)).to_ascii_lowercase();
     let login = ["login", "authentication", "logged in"]
         .iter()
@@ -402,13 +417,24 @@ fn pipes(line: &str) -> Pairs<'_> {
     kv
 }
 
+/// True if `mark` is in the name of a structured data element (`[name@2620 `)
+/// at the start of the message.
+fn structured(line: &str, mark: &str) -> bool {
+    line.find(mark).is_some_and(|i| {
+        line[..i]
+            .rfind(['[', ' ', '"'])
+            // (a whole RFC 5424 header, if its time could not be read)
+            .is_some_and(|o| line.as_bytes()[o] == b'[' && text::early(line, o, 6))
+    })
+}
+
 pub fn is_checkpoint(line: &str) -> bool {
     ["CheckPoint ", "CheckPoint[", "Check Point "]
         .iter()
         .any(|s| line.contains(s))
         && line.contains(":\"")
         || line.contains("loguid:\"") && line.contains("origin:\"")
-        || CP_OID.iter().any(|s| line.contains(s))
+        || CP_OID.iter().any(|s| structured(line, s))
         || is_checkpoint_pipes(line)
 }
 
@@ -478,11 +504,13 @@ pub fn checkpoint(line: &str, h: &Header) -> Option<Record> {
         let v = &s[i + 2..];
         // The end: `"; ` or `"]`; values may hold quotes of their own.
         let end = v
-            .find("\"; ")
+            .match_indices("\"; ")
+            .map(|(i, _)| i)
+            .find(|i| !escaped(v, *i))
             .or_else(|| v.rfind("\"]"))
             .or_else(|| v.rfind('"'))
             .unwrap_or(v.len());
-        kv.push((key, Cow::Borrowed(&v[..end])));
+        kv.push((key, plain(&v[..end])));
         s = v.get(end + 1..).unwrap_or("");
     }
     if let Some(s) = time::epoch(peek(&kv, "time")) {
@@ -502,6 +530,40 @@ pub fn checkpoint(line: &str, h: &Header) -> Option<Record> {
     }
     r.rest(kv);
     Some(r)
+}
+
+/// True if the quote at `at` belongs to the value: Log Exporter writes `"` as
+/// `\"`. A path that ends in a backslash, from a gateway that escapes
+/// nothing, is followed by the next `name:"`.
+fn escaped(v: &str, at: usize) -> bool {
+    let slashes = v[..at].bytes().rev().take_while(|c| *c == b'\\').count();
+    let next = v[at + 3..].trim_start();
+    let name = next
+        .bytes()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        .count();
+    slashes % 2 == 1
+        && !(name > 0 && next[name..].starts_with(":\"") && !next[name + 2..].starts_with(';'))
+}
+
+/// A value without Log Exporter's escapes (`\"`, `\\`, `\]`). With any other
+/// backslash in it (`\\server\share`), it was not escaped.
+fn plain(v: &str) -> Cow<'_, str> {
+    if !v.contains('\\') {
+        return Cow::Borrowed(v);
+    }
+    let mut out = String::with_capacity(v.len());
+    let mut it = v.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => match it.next() {
+                Some(n @ ('"' | '\\' | ']')) => out.push(n),
+                _ => return Cow::Borrowed(v),
+            },
+            c => out.push(c),
+        }
+    }
+    Cow::Owned(out)
 }
 
 fn checkpoint_fields(r: &mut Record, kv: &mut Pairs, product: &str) {
@@ -571,14 +633,16 @@ fn checkpoint_fields(r: &mut Record, kv: &mut Pairs, product: &str) {
 // ---------------------------------------------------------------- Juniper SRX
 
 pub fn is_juniper(line: &str) -> bool {
-    if line.contains("junos@") {
+    if structured(line, "junos@") {
         return true;
     }
     if !line.contains('_') {
         return false;
     }
-    let Some(c) = JUNOS_TAG.captures(line) else {
-        return JUNOS_APP.is_match(line);
+    // Where a device puts it, not in a user name.
+    let early = |m: Option<regex::Match>| m.is_some_and(|m| text::early(line, m.start(), 4));
+    let Some(c) = JUNOS_TAG.captures(line).filter(|c| early(c.get(1))) else {
+        return early(JUNOS_APP.find(line));
     };
     // `LOGIN_SUCCESS: `, `UI_THEME: `: anyone's words, unless one of the
     // system's own programs says them.
@@ -745,7 +809,9 @@ pub fn juniper(line: &str, h: &Header) -> Option<Record> {
     };
     r.set(F::Category, cat);
     if cat == "auth" && !r.has(F::Outcome) {
-        let l = crate::said(line, r.get(F::User));
+        // Not the header: a host can be called `failover-srx`.
+        let msg = tag.map_or(h.body, |t| &line[t.start()..]);
+        let l = crate::said(msg, r.get(F::User));
         if crate::has_word(&l, &["fail", "invalid"]) {
             r.set(F::Outcome, "failure");
         } else if starts(&["UI_LOGIN_EVENT", "UI_AUTH_EVENT"]) || crate::has_word(&l, &["accepted"])
@@ -848,7 +914,12 @@ fn plain_flow(r: &mut Record, msg: &str) {
         ] {
             r.set(f, &c[i]);
         }
-    } else if let Some(c) = J_FROM.captures(msg).filter(|c| crate::is_ip(&c[1])) {
+    } else if let Some(c) = J_FROM
+        .captures_iter(msg)
+        // The last one: the user name comes before.
+        .filter(|c| crate::is_ip(&c[1]))
+        .last()
+    {
         r.set(F::SrcIp, &c[1]);
     }
 }
