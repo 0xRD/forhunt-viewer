@@ -41,13 +41,17 @@ pub enum Reader {
     Forhunt,
     /// Firewall, VPN, web server and proxy logs (`netlog.rs`).
     Netlog,
+    /// Microsoft 365, Entra ID, CloudTrail (`jsonlog.rs`).
+    Cloud,
+    /// Any other JSON.
+    Json,
 }
 
 pub struct Converted {
     pub reader: Reader,
     pub csv: PathBuf,
     pub events: u64,
-    /// The products found, for the logs of `netlog.rs`.
+    /// What was found, for logs: the products, or the fields.
     pub summary: String,
     pub warnings: Vec<String>,
     pub cached: bool,
@@ -82,6 +86,13 @@ impl Conversion {
         Conversion::spawn(Reader::Netlog, inputs, cache)
     }
 
+    /// Starts converting logs in JSON into one CSV under `cache/jsonlog/`:
+    /// `cloud` with the common columns, else one column per field.
+    pub fn json(inputs: Vec<PathBuf>, cloud: bool, cache: &Path) -> Conversion {
+        let reader = if cloud { Reader::Cloud } else { Reader::Json };
+        Conversion::spawn(reader, inputs, cache)
+    }
+
     fn spawn(reader: Reader, inputs: Vec<PathBuf>, cache: &Path) -> Conversion {
         let label = label(&inputs);
         let evidence = evidence_arg(&inputs);
@@ -100,6 +111,10 @@ impl Conversion {
                     match reader {
                         Reader::Forhunt => run_evidence(&inputs, &cache, &label, job),
                         Reader::Netlog => run_netlog(&inputs, &cache, &label, job).map(|c| vec![c]),
+                        Reader::Cloud | Reader::Json => {
+                            let cloud = reader == Reader::Cloud;
+                            run_json(&inputs, cloud, &cache, &label, job).map(|c| vec![c])
+                        }
                     }
                 }));
                 let _ = tx.send(match r {
@@ -143,7 +158,7 @@ impl Conversion {
 }
 
 /// Progress so far, its end, and whether to stop.
-type Job<'a> = (&'a AtomicU64, &'a AtomicU64, &'a AtomicBool);
+pub type Job<'a> = (&'a AtomicU64, &'a AtomicU64, &'a AtomicBool);
 
 fn run_netlog(
     inputs: &[PathBuf],
@@ -154,17 +169,29 @@ fn run_netlog(
     crate::netlog::run(inputs, &cache.join("netlog"), label, done, total, cancel)
 }
 
-/// forhunt's evidence, then the firewall and web logs of the folders. A folder
-/// holding only one of them is no error.
+fn run_json(
+    inputs: &[PathBuf],
+    cloud: bool,
+    cache: &Path,
+    label: &str,
+    job: Job,
+) -> Result<Converted, String> {
+    crate::jsonlog::run(inputs, cloud, &cache.join("jsonlog"), label, job)
+}
+
+/// forhunt's evidence, then the firewall, web, cloud and JSON logs of the
+/// folders. A folder holding only one of them is no error.
 fn run_evidence(
     inputs: &[PathBuf],
     cache: &Path,
     label: &str,
     job: Job,
 ) -> Result<Vec<Converted>, String> {
-    let logs = crate::netlog::find(inputs, job.2);
+    let (cloud, json) = crate::jsonlog::find(inputs, job.2);
+    let mut logs = crate::netlog::find(inputs, job.2);
+    logs.retain(|p| !cloud.contains(p) && !json.contains(p));
     let first = run(inputs, &cache.join("forhunt"), label, job.0, job.1, job.2);
-    if logs.is_empty() || job.2.load(Ordering::Relaxed) {
+    if (logs.is_empty() && cloud.is_empty() && json.is_empty()) || job.2.load(Ordering::Relaxed) {
         return first.map(|c| vec![c]);
     }
     // Evidence forhunt could not read must not hide the logs.
@@ -172,14 +199,22 @@ fn run_evidence(
         Ok(c) => (vec![c], None),
         Err(e) => (Vec::new(), (e != NOTHING).then_some(e)),
     };
-    let mut c = run_netlog(&logs, cache, label, job)?;
-    c.warnings.extend(failed);
-    out.push(c);
+    if !logs.is_empty() {
+        out.push(run_netlog(&logs, cache, label, job)?);
+    }
+    for (files, is_cloud) in [(cloud, true), (json, false)] {
+        if !files.is_empty() {
+            out.push(run_json(&files, is_cloud, cache, label, job)?);
+        }
+    }
+    if let Some(c) = out.first_mut() {
+        c.warnings.extend(failed);
+    }
     Ok(out)
 }
 
 const NOTHING: &str =
-    "no event log, NTFS, prefetch, registry, mail file, firewall log or web log found";
+    "no event log, NTFS, prefetch, registry, mail file, firewall, web or cloud log found";
 
 /// A file of this conversion alone, inside `dir`: the same evidence may be
 /// converting twice at once (dropped again while the first parse runs).

@@ -44,7 +44,7 @@ const OPS: &[&str] = &[
 const ISSUES: &str = "https://github.com/0xRD/forhunt-viewer/issues/new";
 
 /// Start page: what can be opened.
-const FORMATS: [(&str, &str); 8] = [
+const FORMATS: [(&str, &str); 9] = [
     (
         "CSV / TSV",
         "timelines from forhunt, EvtxECmd, MFTECmd, Hayabusa, plaso…",
@@ -63,6 +63,10 @@ const FORMATS: [(&str, &str); 8] = [
     (
         "Firewall, VPN, web and proxy logs",
         "one timeline with the same columns for every vendor below",
+    ),
+    (
+        "JSON and cloud logs",
+        "Microsoft 365, Entra ID, CloudTrail as one timeline; any other JSON as a table",
     ),
     ("Evidence folder", "all of the above found inside it"),
 ];
@@ -348,17 +352,23 @@ impl App {
 
     /// Opens files picked or dropped together: CSVs each in a tab, all the
     /// forhunt evidence (EVTX, $MFT, $J, prefetch, hives, mailboxes, folders) as one timeline,
-    /// and all the firewall, VPN and web logs as another.
+    /// all the firewall, VPN, web and proxy logs as another, and so for the
+    /// cloud logs and for other JSON.
     pub fn open_many(&mut self, paths: Vec<PathBuf>) {
         let (evidence, csvs): (Vec<PathBuf>, Vec<PathBuf>) = paths
             .into_iter()
             .partition(|p| crate::convert::is_evidence(p));
+        // JSON first: some of its lines hold what a firewall log has.
+        let (json, csvs): (Vec<PathBuf>, Vec<PathBuf>) = csvs
+            .into_iter()
+            .partition(|p| crate::jsonlog::kind(p).is_some());
         let (logs, csvs): (Vec<PathBuf>, Vec<PathBuf>) =
             csvs.into_iter().partition(|p| crate::netlog::is_log(p));
         for p in csvs {
             self.open_plain(p);
         }
         self.open_logs(logs);
+        self.open_json(json);
         if !evidence.is_empty() {
             for p in &evidence {
                 self.settings.add_recent(p.clone());
@@ -388,6 +398,27 @@ impl App {
         self.settings.save();
         self.conversions
             .push(crate::convert::Conversion::netlog(logs, &self.cache_dir));
+    }
+
+    /// Opens logs in JSON: the cloud ones together as one timeline, the
+    /// others together as one table.
+    pub fn open_json(&mut self, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        for p in &files {
+            self.settings.add_recent(p.clone());
+        }
+        self.settings.save();
+        let (cloud, other): (Vec<PathBuf>, Vec<PathBuf>) = files
+            .into_iter()
+            .partition(|p| crate::jsonlog::kind(p).is_some_and(|k| k.cloud));
+        for (files, cloud) in [(cloud, true), (other, false)] {
+            if !files.is_empty() {
+                let c = crate::convert::Conversion::json(files, cloud, &self.cache_dir);
+                self.conversions.push(c);
+            }
+        }
     }
 
     fn open_table(&mut self, path: &Path) -> bool {
@@ -435,11 +466,12 @@ impl App {
     /// Opens the CSV of a conversion; `both` when the folder gave one of
     /// each kind.
     fn open_converted(&mut self, c: &Conversion, done: Converted, both: bool) {
-        let logs = done.reader == Reader::Netlog;
-        let label = if both && logs {
-            format!("{} (firewall / web)", c.label)
-        } else {
-            c.label.clone()
+        let logs = done.reader != Reader::Forhunt;
+        let label = match done.reader {
+            Reader::Netlog if both => format!("{} (firewall / web)", c.label),
+            Reader::Cloud if both => format!("{} (cloud)", c.label),
+            Reader::Json if both => format!("{} (JSON)", c.label),
+            _ => c.label.clone(),
         };
         if self.open_table(&done.csv) {
             if let Some(t) = self.tabs.get_mut(self.active) {
@@ -498,6 +530,8 @@ impl App {
                 let text = match c.reader {
                     Reader::Forhunt => format!("forhunt: parsing {}", c.label),
                     Reader::Netlog => format!("Firewall / web log: reading {}", c.label),
+                    Reader::Cloud => format!("Cloud log: reading {}", c.label),
+                    Reader::Json => format!("JSON: reading {}", c.label),
                 };
                 match c.fraction() {
                     Some(f) => {
@@ -524,8 +558,8 @@ impl App {
             .add_filter(
                 "CSV, logs and evidence",
                 &[
-                    "csv", "tsv", "txt", "tab", "psv", "log", "gz", "evtx", "pf", "hve", "dat",
-                    "ost", "pst",
+                    "csv", "tsv", "txt", "tab", "psv", "log", "json", "jsonl", "ndjson", "gz",
+                    "evtx", "pf", "hve", "dat", "ost", "pst",
                 ],
             )
             .add_filter("All files", &["*"])
@@ -986,7 +1020,8 @@ impl App {
             "Open evidence folder…",
             "",
             "every .evtx / $MFT / $J / .pf / registry hive / .ost / .pst inside, parsed by \
-             forhunt into one timeline; its firewall, VPN, web and proxy logs in another",
+             forhunt into one timeline; its firewall, VPN, web and proxy logs in another, its \
+             cloud logs and JSON logs too",
         ) {
             self.open_folder_dialog();
         }
@@ -994,6 +1029,13 @@ impl App {
             let tip = "for a log that opened as plain text; lines no parser knows are kept";
             if widgets::entry(ui, true, "Firewall / VPN / web log (beta)…", "", tip) {
                 self.open_as_dialog(true);
+            }
+            let tip = "one row per record: Microsoft 365, Entra ID and CloudTrail with common \
+                       columns, any other with one column per field";
+            if widgets::entry(ui, true, "JSON or cloud log (beta)…", "", tip)
+                && let Some(files) = rfd::FileDialog::new().pick_files()
+            {
+                self.open_json(files);
             }
             let tip = "the lines as they are, without looking for a known log format";
             if widgets::entry(ui, true, "Plain text or CSV…", "", tip) {
@@ -2329,6 +2371,20 @@ impl App {
                                      no real address, name or user.",
                                 );
                         });
+                        ui.add_space(8.0);
+                        widgets::section(ui, "Supported JSON and cloud logs (beta)");
+                        egui::Grid::new("json")
+                            .num_columns(2)
+                            .min_row_height(14.0)
+                            .spacing([16.0, 4.0])
+                            .show(ui, |ui| {
+                                for s in fhv_jsonlog::SUPPORTED {
+                                    ui.label(s.vendor).on_hover_text(s.formats);
+                                    ui.label(RichText::new(s.logs).weak())
+                                        .on_hover_text(s.formats);
+                                    ui.end_row();
+                                }
+                            });
                         ui.add_space(6.0);
                         widgets::hint(
                             ui,

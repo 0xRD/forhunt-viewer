@@ -21,7 +21,8 @@ Open work, roughly by priority.
   editor (#3); value autocomplete in the query bar (#1); column order per
   file outside sessions (#2); README theme screenshots (#12).
 - Merged timeline of several CSV files (evidence files already merge, D-033).
-- JSONL input.
+- JSON logs: common columns for more sources (Google Workspace, Okta, Azure
+  activity, Suricata, EDR exports); names for Microsoft's application ids.
 
 ## Input
 - Prefetch `ExecutableName` stops at 29 characters, as stored: say so in the UI.

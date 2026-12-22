@@ -17,6 +17,9 @@ It is the graphical companion of
   log as it is, `.gz` included.
 - **Web server and proxy logs**, in beta: [IIS, Apache, Nginx, HAProxy and
   Squid](#supported-web-servers-and-proxies-beta), in the same columns.
+- **JSON and cloud logs**, in beta: [Microsoft 365, Entra ID and AWS
+  CloudTrail](#supported-json-and-cloud-logs-beta) as one timeline, any other
+  JSON or JSON Lines file as a table with one column per field.
 - **CSV / TSV**: forhunt, Eric Zimmerman's tools (EvtxECmd, MFTECmd...),
   Hayabusa, plaso, or anything else.
 
@@ -67,6 +70,24 @@ They share the firewall columns, plus `Method`, `Status`, `Host`, `Url`,
 `UserAgent` and `Referer`: web, proxy and firewall logs opened together make
 one timeline. W3C logs of other programs are read too when they have their
 `#Fields` line. [Details and limits](docs/GUIDE.md#web-server-and-proxy-logs).
+
+## Supported JSON and cloud logs (beta)
+
+| Source | Logs | Exports |
+|---|---|---|
+| Microsoft 365 | Unified Audit Log | Purview and PowerShell CSV (AuditData), Management Activity API and other JSON |
+| Microsoft Entra ID | sign-in and audit logs | JSON of the portal, Microsoft Graph, Azure Monitor and Log Analytics |
+| AWS | CloudTrail | S3 files (.json.gz), lookup-events, JSON Lines |
+| Any other | JSON and JSON Lines | one column per field: Suricata eve.json, Zeek, Elasticsearch, Splunk and EDR exports |
+
+Drop the export as it is, `.gz` included, or a folder of them. Microsoft 365,
+Entra ID and CloudTrail records share the same columns (`User`, `SrcIp`,
+`Action`, `Target`, `Outcome`, `Session`...), so an intrusion can be followed
+from one to the other. Forwarding rules, role changes and login errors are
+spelled out in `Message`. No record is dropped.
+[Details and limits](docs/GUIDE.md#json-and-cloud-logs).
+
+![A mailbox takeover followed from Entra ID and Microsoft 365 to AWS in one timeline, with the inbox rule spelled out in the selected row](docs/screenshots/cloud.png)
 
 ## Highlights
 

@@ -1,0 +1,15 @@
+[package]
+name = "fhv-jsonlog"
+description = "JSON log readers of forhunt-viewer: any JSON as a table, Microsoft 365, Entra ID and AWS CloudTrail as one timeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Kept free of the viewer's other crates but for the reading of times.
+[dependencies]
+fhv-netlog.workspace = true
+
+[lints]
+workspace = true

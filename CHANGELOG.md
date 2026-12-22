@@ -7,6 +7,13 @@
   HAProxy and Squid. They share the columns of the firewall logs, with `Method`,
   `Status`, `Host`, `UserAgent` and `Referer` added, so an attack can be followed
   from the firewall to the web server in one timeline.
+- **JSON and cloud logs (beta)** open directly. Microsoft 365 (Unified Audit
+  Log, also the CSV exports of Purview and PowerShell), Entra ID sign-in and
+  audit logs, and AWS CloudTrail make one timeline with common columns. Any
+  other JSON or JSON Lines file (Suricata, Zeek, Elasticsearch, Splunk, EDR
+  exports...) becomes a table with one column per field. `.gz` files and
+  folders work too.
+- **File > Open as** has *JSON or cloud log*.
 
 ## 0.12.0 (2026-12-22)
 

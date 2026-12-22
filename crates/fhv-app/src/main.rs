@@ -21,6 +21,7 @@ mod grid;
 mod groups;
 mod iocs;
 mod iocs_app;
+mod jsonlog;
 mod lookup;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -51,6 +52,8 @@ mod ui_tests_iocs;
 #[cfg(test)]
 mod ui_tests_issues;
 #[cfg(test)]
+mod ui_tests_jsonlog;
+#[cfg(test)]
 mod ui_tests_menus;
 #[cfg(test)]
 mod ui_tests_netlog;
@@ -76,7 +79,7 @@ fn main() -> eframe::Result {
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "forhunt-viewer {}: fast timeline / CSV viewer\n\nusage: forhunt-viewer [PATH...]\n\nPATH: a CSV/TSV, a firewall, VPN, web server or proxy log, or Windows event logs (.evtx), $MFT, $J, prefetch (.pf), registry hives, Outlook mailboxes (.ost, .pst) or a folder of them\n(parsed by forhunt into one timeline). Files are opened read-only; indexes and\nparsed timelines are cached in the OS cache directory.",
+            "forhunt-viewer {}: fast timeline / CSV viewer\n\nusage: forhunt-viewer [PATH...]\n\nPATH: a CSV/TSV, a firewall, VPN, web server or proxy log, a log in JSON (Microsoft 365, Entra ID, CloudTrail, any other), or Windows event logs (.evtx), $MFT, $J, prefetch (.pf), registry hives, Outlook mailboxes (.ost, .pst) or a folder of them\n(parsed by forhunt into one timeline). Files are opened read-only; indexes and\nparsed timelines are cached in the OS cache directory.",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
