@@ -22,21 +22,20 @@ macro_rules! columns {
 }
 
 columns! {
-    /// auth, admin, read, mail, file, data, threat, dlp or api.
+    /// auth, admin, read, mail, file, data, threat or dlp.
     Category,
     /// success or failure, when the record says so.
     Outcome,
-    SrcIp,
-    SrcPort,
-    /// Country, city.
-    Location,
     User,
     /// The operation, in the service's words.
     Action,
     /// What it was done to.
     Target,
-    Application,
+    SrcIp,
+    /// Country, city.
+    Location,
     Message,
+    Application,
     ErrorCode,
     /// Entra ID's risk level and state.
     Risk,
@@ -44,6 +43,7 @@ columns! {
     Device,
     /// Session, or AWS access key: what one intruder's actions share.
     Session,
+    SrcPort,
     /// Tenant or AWS account.
     Tenant,
     Region,

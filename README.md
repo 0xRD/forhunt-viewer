@@ -70,6 +70,8 @@ from one to the other. Forwarding rules, role changes and login errors are
 spelled out in `Message`. No record is dropped.
 [Details and limits](docs/GUIDE.md#json-and-cloud-logs).
 
+![A mailbox takeover followed from Entra ID and Microsoft 365 to AWS in one timeline, with the inbox rule spelled out in the selected row](docs/screenshots/cloud.png)
+
 ## Highlights
 
 - **Fast.** First rows in under a second on a 5 GB file, cached index for

@@ -516,3 +516,47 @@ fn more_fields_than_columns() {
             .contains("\"k253\":\"253\"")
     );
 }
+
+/// Evidence may be damaged anywhere: bytes changed, cut or doubled never
+/// make the reader panic.
+#[test]
+fn damaged_files_do_not_panic() {
+    let files = [
+        format!("{{\"Records\":[{RULE},{RULE}]}}"),
+        format!("{RULE}\n{RULE}\n"),
+        format!("{{\"hits\":{{\"hits\":[{{\"_source\":{RULE}}}]}}}}"),
+        format!("AuditData;x\n\"{}\";1\n", RULE.replace('"', "\"\"")),
+    ];
+    let mut seed = 7u64;
+    let mut random = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for round in 0..4000 {
+        let mut b = files[round % files.len()].clone().into_bytes();
+        for _ in 0..1 + random(4) {
+            let i = random(b.len());
+            match random(3) {
+                0 => b[i] = b"{}[]\",:\\\n\xFFu0"[random(12)],
+                1 => b.truncate(i + 1),
+                _ => b.insert(i, b"{}[]\",:\\\n\xFFu0"[random(12)]),
+            }
+        }
+        let Some(k) = sniff(&b, round % 2 == 0) else {
+            continue;
+        };
+        let mut s = Splitter::new(k.shape.clone());
+        while let Some(r) = s.next(&b, true) {
+            let text = String::from_utf8_lossy(&b[r]).into_owned();
+            let text = crate::audit(&k.shape, &text);
+            if let Some(v) = parse(crate::record(&text)) {
+                event(&v);
+                let mut n = Names::default();
+                n.add(&v);
+                n.columns().row(&v);
+            }
+        }
+    }
+}
