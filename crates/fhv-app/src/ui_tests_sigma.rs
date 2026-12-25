@@ -733,12 +733,32 @@ fn around_a_detection_and_back() {
     for rerun in [false, true] {
         let t = &mut h.state_mut().tabs[0];
         let m = crate::around::moment(&t.engine, true, Some(before.0[7]), None).unwrap();
-        crate::around::enter(t, m, 30);
+        let pick = crate::around::Pick {
+            minutes: 30,
+            keep: false,
+        };
+        crate::around::enter(t, m, pick);
         wait(&mut h, "around", settled);
         assert_eq!(h.state().tabs[0].view.len(), 300, "nothing filtered");
+        // Every row is in the window: those of the view before.
+        crate::around::apply(
+            &mut h.state_mut().tabs[0],
+            crate::around::Action::Keep(true),
+        );
+        wait(&mut h, "kept", settled);
+        let kept = |h: &Harness<'static, App>| {
+            let mut v: Vec<u32> = h.state().tabs[0].view.iter().collect();
+            v.sort();
+            v
+        };
+        let mut want = before.0.clone();
+        want.sort();
+        assert_eq!(kept(&h), want);
         if rerun {
             h.state_mut().run_sigma();
             wait(&mut h, "second run", detected);
+            wait(&mut h, "kept again", settled);
+            assert_eq!(kept(&h), want);
         }
         crate::around::back(&mut h.state_mut().tabs[0]);
         wait(&mut h, "back", settled);

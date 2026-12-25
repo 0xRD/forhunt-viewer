@@ -974,6 +974,79 @@ impl Detections {
             .collect()
     }
 
+    pub fn focus_label(&self, f: &Focus) -> String {
+        match f {
+            Focus::AtLeast(1) => "Sigma: all detections".into(),
+            Focus::AtLeast(l) if *l >= 5 => "Sigma: critical".into(),
+            Focus::AtLeast(l) => format!("Sigma: {} and above", LEVELS[*l as usize]),
+            Focus::Rule(r) => format!("Sigma: {}", self.set.rules()[*r as usize].title),
+        }
+    }
+
+    /// Rows a detections filter is about.
+    pub fn focus_rows(&self, f: &Focus) -> RoaringBitmap {
+        match f {
+            Focus::AtLeast(l) => {
+                let mut b = RoaringBitmap::new();
+                for x in (*l).max(1)..=5 {
+                    b |= &self.level[x as usize];
+                }
+                b
+            }
+            Focus::Rule(r) => self
+                .hits
+                .iter()
+                .find(|(x, _)| x == r)
+                .map(|(_, b)| b.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Rows of the levels whose name holds `text` (lower case).
+    fn level_text_rows(&self, text: &str) -> RoaringBitmap {
+        let mut b = RoaringBitmap::new();
+        for (name, rows) in LEVELS.iter().zip(&self.level).skip(1) {
+            if name.contains(text) {
+                b |= rows;
+            }
+        }
+        b
+    }
+
+    /// Rows of the rules whose title holds `text` (lower case).
+    fn rule_text_rows(&self, text: &str) -> RoaringBitmap {
+        let rules = self.set.rules();
+        let mut b = RoaringBitmap::new();
+        for (r, rows) in &self.hits {
+            if rules[*r as usize].title.to_lowercase().contains(text) {
+                b |= rows;
+            }
+        }
+        b
+    }
+
+    /// Rows whose Sigma columns contain the filter texts, case ignored
+    /// (None: no text). Computed per level and per rule, never per row.
+    pub fn col_text_rows(&self, text: &[String; 2]) -> Option<RoaringBitmap> {
+        let [lt, rt] = text.each_ref().map(|t| t.trim().to_lowercase());
+        let level = (!lt.is_empty()).then(|| self.level_text_rows(&lt));
+        let rule = (!rt.is_empty()).then(|| self.rule_text_rows(&rt));
+        match (level, rule) {
+            (Some(a), Some(b)) => Some(a & b),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Rows whose Sigma columns contain `needle`, case ignored, if any do.
+    pub fn found_rows(&self, needle: &str) -> Option<RoaringBitmap> {
+        let n = needle.to_lowercase();
+        if n.is_empty() {
+            return None;
+        }
+        let b = self.level_text_rows(&n) | self.rule_text_rows(&n);
+        (!b.is_empty()).then_some(b)
+    }
+
     pub fn count_at_least(&self, level: u8) -> u64 {
         (level.max(1)..=5)
             .map(|l| self.level[l as usize].len())
@@ -1095,22 +1168,7 @@ impl TabSigma {
             self.focus = None;
             return;
         };
-        let rows = match f {
-            Focus::AtLeast(l) => {
-                let mut b = RoaringBitmap::new();
-                for x in (*l).max(1)..=5 {
-                    b |= &res.level[x as usize];
-                }
-                b
-            }
-            Focus::Rule(r) => res
-                .hits
-                .iter()
-                .find(|(x, _)| x == r)
-                .map(|(_, b)| b.clone())
-                .unwrap_or_default(),
-        };
-        self.focus_rows = Some((f.clone(), Arc::new(rows)));
+        self.focus_rows = Some((f.clone(), Arc::new(res.focus_rows(f))));
     }
 
     /// Sets the filter text under Sigma column `i` (#44).
@@ -1126,38 +1184,11 @@ impl TabSigma {
         self.col_rows = None;
     }
 
-    /// Rows whose Sigma columns contain the filter texts (case ignored): a
-    /// level text keeps the levels whose name holds it, a rule text the
-    /// rows of the rules whose title holds it. Computed per level and per
-    /// rule, never per row.
     fn update_col_rows(&mut self) {
-        self.col_rows = None;
-        let Some(res) = &self.result else { return };
-        let [lt, rt] = self.col_text.clone().map(|t| t.trim().to_lowercase());
-        let mut out: Option<RoaringBitmap> = None;
-        if !lt.is_empty() {
-            let mut b = RoaringBitmap::new();
-            for (name, rows) in LEVELS.iter().zip(&res.level).skip(1) {
-                if name.contains(&lt) {
-                    b |= rows;
-                }
-            }
-            out = Some(b);
-        }
-        if !rt.is_empty() {
-            let rules = res.set.rules();
-            let mut b = RoaringBitmap::new();
-            for (r, rows) in &res.hits {
-                if rules[*r as usize].title.to_lowercase().contains(&rt) {
-                    b |= rows;
-                }
-            }
-            out = Some(match out {
-                Some(a) => a & b,
-                None => b,
-            });
-        }
-        self.col_rows = out.map(Arc::new);
+        let res = self.result.as_ref();
+        self.col_rows = res
+            .and_then(|res| res.col_text_rows(&self.col_text))
+            .map(Arc::new);
     }
 
     /// Rows whose Sigma columns contain `needle` (case ignored), for the
@@ -1168,23 +1199,7 @@ impl TabSigma {
         }
         self.find = None;
         let Some(res) = &self.result else { return };
-        let n = needle.to_lowercase();
-        if n.is_empty() {
-            return;
-        }
-        let mut b = RoaringBitmap::new();
-        for (name, rows) in LEVELS.iter().zip(&res.level).skip(1) {
-            if name.contains(&n) {
-                b |= rows;
-            }
-        }
-        let rules = res.set.rules();
-        for (r, rows) in &res.hits {
-            if rules[*r as usize].title.to_lowercase().contains(&n) {
-                b |= rows;
-            }
-        }
-        if !b.is_empty() {
+        if let Some(b) = res.found_rows(needle) {
             self.find = Some((needle.to_string(), Arc::new(b)));
         }
     }
@@ -1213,13 +1228,7 @@ impl TabSigma {
 
     pub fn focus_label(&self) -> Option<String> {
         let f = self.focus.as_ref()?;
-        let res = self.result.as_ref()?;
-        Some(match f {
-            Focus::AtLeast(1) => "Sigma: all detections".into(),
-            Focus::AtLeast(l) if *l >= 5 => "Sigma: critical".into(),
-            Focus::AtLeast(l) => format!("Sigma: {} and above", LEVELS[*l as usize]),
-            Focus::Rule(r) => format!("Sigma: {}", res.set.rules()[*r as usize].title),
-        })
+        Some(self.result.as_ref()?.focus_label(f))
     }
 
     /// Progress of a run: (text, fraction).
@@ -1326,6 +1335,10 @@ pub fn poll(t: &mut Tab) -> bool {
                         if t.search_filter {
                             t.requery();
                         }
+                    }
+                    // The filters kept around a time may be about detections.
+                    if t.around.as_ref().is_some_and(|a| a.keep) {
+                        t.requery();
                     }
                     if t.sigma.focus.is_some() {
                         t.sigma.set_focus(focus);

@@ -477,6 +477,8 @@ fn around_a_time_and_back_with_an_ioc_filter() {
     key(&mut h, Modifiers::COMMAND, Key::E);
     wait(&mut h, |a| a.tabs[0].view.len() == 10);
     assert!(h.state().tabs[0].iocs.focus.is_none());
+    h.get_by_label(crate::around::KEEP).click();
+    wait(&mut h, |a| a.tabs[0].view.len() as usize == events);
     key(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::E);
     wait(&mut h, |a| a.tabs[0].view.len() as usize == events);
     assert!(h.state().tabs[0].iocs.focus.is_some(), "the filter is back");

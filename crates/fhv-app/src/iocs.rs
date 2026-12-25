@@ -91,6 +91,23 @@ pub struct Focus {
     pub not: bool,
 }
 
+impl Focus {
+    /// Its rows as a filter term.
+    pub fn expr(&self) -> fhv_engine::Expr {
+        use fhv_engine::Expr;
+        let rows = Expr::Rows(self.rows.clone());
+        if self.not {
+            Expr::Not(Box::new(rows))
+        } else {
+            rows
+        }
+    }
+
+    pub fn chip_text(&self) -> String {
+        format!("{}IOC: {}", if self.not { "not " } else { "" }, self.label)
+    }
+}
+
 struct Job {
     rx: Receiver<Result<(List, Vec<u8>), String>>,
     cancel: Arc<AtomicBool>,
@@ -219,14 +236,7 @@ impl TabIocs {
 
     /// Rows of the filter chip, as a term of the tab's query.
     pub fn filter(&self) -> Option<fhv_engine::Expr> {
-        use fhv_engine::Expr;
-        let f = self.focus.as_ref()?;
-        let rows = Expr::Rows(f.rows.clone());
-        Some(if f.not {
-            Expr::Not(Box::new(rows))
-        } else {
-            rows
-        })
+        self.focus.as_ref().map(Focus::expr)
     }
 
     /// Shows only these indicators.
@@ -1445,7 +1455,7 @@ fn tag(t: &mut Tab, rows: &RoaringBitmap) {
     t.tags_unsaved |= new > 0;
     t.iocs.tags = None;
     t.repaint_cells();
-    if t.tagged_only {
+    if t.filters_on_tags() {
         t.requery();
     }
     t.iocs.note = Some(match rows.len() - new {

@@ -163,6 +163,9 @@ pub struct AroundSer {
     pub minutes: i64,
     #[serde(default)]
     pub same_computer: bool,
+    /// The filters of the view before apply too (absent before 0.13.2).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_filters: bool,
     #[serde(default)]
     pub sort: Vec<(String, bool)>,
     #[serde(default)]
@@ -289,6 +292,7 @@ fn around_ser(a: &Around, tab: &Tab) -> AroundSer {
         time: crate::around::saved_time(a),
         minutes: a.minutes,
         same_computer: a.host.as_ref().is_some_and(|h| h.on),
+        keep_filters: a.keep,
         sort: sort_ser(&s.sort, cols),
         sort_by_row: s.sort.first().filter(|k| k.is_row()).map(|k| k.desc),
         filters: filters_ser(&s.filters, cols),
@@ -353,6 +357,7 @@ fn around_de(a: &AroundSer, cols: &[String]) -> Result<Wanted, String> {
         time: a.time.clone(),
         minutes: a.minutes,
         same_computer: a.same_computer,
+        keep_filters: a.keep_filters,
         state,
     })
 }
@@ -418,6 +423,7 @@ pub fn capture(tab: &Tab) -> Session {
 pub fn apply(tab: &mut Tab, s: &Session) -> Vec<String> {
     let mut warn = Vec::new();
     (tab.around, tab.place, tab.around_wanted) = (None, None, None);
+    tab.around_ask = None;
     if s.file_len != tab.table.file_len {
         warn.push(format!(
             "the session was saved for a file of {} bytes, this one has {}: tags may point at other rows",

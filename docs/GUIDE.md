@@ -246,12 +246,18 @@ version.
   > anything they contain.
 
 - **What else happened at that moment?** Right-click a row > *Show events
-  around this time* > *± 1*, *± 5* or *± 30 minutes* (Ctrl+E: ± 5). The time
+  around this time* > *± 1*, *± 5* or *± 30 minutes* (Ctrl+E: ± 5), or
+  *Other duration…* (`90` minutes, `1h30`, `2d`: up to a year). The time
   is the clicked cell's if its column holds times, else the row's main time
   column; the menu names the one used. Your filters, query, sort and grouping
   are set aside, and every event in the window is shown in time order with
   your row selected in the middle. Both ends are included, to 100 ns; the
   search text stays highlighted.
+  - **Only the events that match your filters**: with filters in force, the menu
+    has each width a second time, *my filters kept*. *Keep my filters*, above the
+    grid, switches between those and every event, and names the filters on
+    hover. They follow your tags, and are changed in the previous view, not
+    here. Ctrl+E shows every event; from inside, it keeps the choice made.
   - The marker above the grid changes the width, keeps only the row's
     computer, and goes back to the row when you click its time. It says how
     many rows have no readable time: they cannot be placed in the window.

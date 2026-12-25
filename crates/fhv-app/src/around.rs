@@ -1,6 +1,7 @@
 //! "Show events around this time": every row of the file whose time is
-//! within some minutes of one row's, whatever filters are in force. Those
-//! are set aside whole and come back with *Back to previous view*.
+//! within some minutes of one row's, whatever filters are in force, or only
+//! those the filters match ([`Around::keep`]). The view before is set aside
+//! whole and comes back with *Back to previous view*.
 //!
 //! The window is a pair of instants (100 ns ticks, UTC), never displayed
 //! text: the column's format, its declared zone and the display zone only
@@ -26,8 +27,14 @@ use crate::widgets::{self, Icon};
 
 /// Minutes offered on each side of the row's time.
 pub const WIDTHS: [i64; 3] = [1, 5, 30];
+/// The widest that can be typed: a year.
+pub const MAX_WIDTH: i64 = 366 * 24 * 60;
+/// Opens [`ask_dialog`].
+pub const OTHER: &str = "Other duration…";
 /// What the shortcut opens.
 const DEFAULT_WIDTH: i64 = 5;
+/// The choice to keep the filters in force, in the marker.
+pub const KEEP: &str = "Keep my filters";
 /// Name of the menu entry.
 pub const MENU: &str = "Show events around this time";
 pub const BACK: &str = "Back to previous view";
@@ -41,6 +48,9 @@ pub struct Around {
     pub col: usize,
     pub center: i64,
     pub minutes: i64,
+    /// The filters of the view before apply in the window too. They stay in
+    /// [`Back::state`]: what is added or cleared here does not change them.
+    pub keep: bool,
     /// The row's computer, when the file names several.
     pub host: Option<Host>,
     /// The view to go back to.
@@ -61,6 +71,53 @@ pub struct Moment {
     pub row: u32,
     pub col: usize,
     pub center: i64,
+}
+
+/// What a menu entry or the shortcut opens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pick {
+    pub minutes: i64,
+    /// Only the events that match the filters in force.
+    pub keep: bool,
+}
+
+/// A picked entry of the menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Choice {
+    Open(Pick),
+    /// Another width: [`ask_dialog`] asks for it.
+    Other,
+}
+
+/// What the menu offers on a tab.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Offer {
+    /// What the shortcut opens: as the view around a time shown, else every
+    /// event of ± 5 minutes.
+    pub usual: Pick,
+    /// There are filters to keep.
+    pub filtered: bool,
+}
+
+impl Offer {
+    pub fn of(t: &Tab) -> Offer {
+        match &t.around {
+            Some(a) => Offer {
+                usual: Pick {
+                    minutes: a.minutes,
+                    keep: a.keep,
+                },
+                filtered: a.back.state.filtered(),
+            },
+            None => Offer {
+                usual: Pick {
+                    minutes: DEFAULT_WIDTH,
+                    keep: false,
+                },
+                filtered: crate::app::filtered(t),
+            },
+        }
+    }
 }
 
 impl Around {
@@ -90,7 +147,78 @@ impl Around {
 
 fn bounds(center: i64, minutes: i64) -> (i64, i64) {
     let half = minutes * 60 * TICKS_PER_SEC;
-    (center.saturating_sub(half), center.saturating_add(half))
+    // An operand has a year from 0 to 9999: a wide window stops there.
+    let year = |y| time::days_from_civil(y, 1, 1) * 86_400 * TICKS_PER_SEC;
+    (
+        center.saturating_sub(half).max(year(0)),
+        center.saturating_add(half).min(year(10_000) - 1),
+    )
+}
+
+/// A width in minutes as typed: `90`, `90 min`, `1h`, `1h30`, `1.5 h`,
+/// `2 days`.
+fn parse_width(text: &str) -> Result<i64, String> {
+    const HOW: &str = "Type minutes, hours or days, like 90, 1h30 or 2d.";
+    let text = text.trim().to_lowercase();
+    let mut rest = text.trim_start_matches('±').trim_start();
+    if rest.is_empty() {
+        return Err(HOW.into());
+    }
+    let mut total = 0.0;
+    // Units go down (`1h30`), each once.
+    let mut last = f64::INFINITY;
+    while !rest.is_empty() {
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.' && c != ',')
+            .unwrap_or(rest.len());
+        let n: f64 = rest[..digits].replace(',', ".").parse().map_err(|_| HOW)?;
+        rest = rest[digits..].trim_start();
+        let letters = rest
+            .find(|c: char| !c.is_alphabetic())
+            .unwrap_or(rest.len());
+        let unit = match &rest[..letters] {
+            // Alone or after hours, minutes: 90 is not 90 days.
+            "" if last.is_infinite() || last == 60.0 => 1.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 1.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 60.0,
+            "d" | "day" | "days" => 1440.0,
+            _ => return Err(HOW.into()),
+        };
+        if unit >= last {
+            return Err(HOW.into());
+        }
+        last = unit;
+        total += n * unit;
+        rest = rest[letters..].trim_start();
+    }
+    if total > MAX_WIDTH as f64 {
+        return Err(format!("At most {} days.", MAX_WIDTH / 1440));
+    }
+    let minutes = total.round();
+    if (total - minutes).abs() > 1e-6 || minutes < 1.0 {
+        return Err("Whole minutes, 1 at least.".into());
+    }
+    Ok(minutes as i64)
+}
+
+/// `45 min`, `1 h`, `1 h 30 min`, `2 d`.
+fn width_text(minutes: i64) -> String {
+    let parts = [
+        (minutes / 1440, "d"),
+        (minutes / 60 % 24, "h"),
+        (minutes % 60, "min"),
+    ];
+    let parts = parts.iter().filter(|(n, _)| *n > 0);
+    parts
+        .map(|(n, u)| format!("{n} {u}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The widths to choose from: the usual ones, and `now` if it is another.
+fn widths(now: i64) -> impl Iterator<Item = i64> {
+    let other = (!WIDTHS.contains(&now)).then_some(now);
+    WIDTHS.into_iter().chain(other)
 }
 
 /// An instant as a filter operand: UTC with its offset and all 7 decimals,
@@ -163,8 +291,9 @@ fn read(engine: &Engine, row: u32, col: usize) -> Result<Moment, String> {
         format!("{name} of this row cannot be read as a time: {v}")
     })?;
     // "Never" as a FILETIME is in the year 30828: no operand can say it.
-    let widest = WIDTHS.iter().copied().max().unwrap_or(0);
-    let (lo, hi) = bounds(center, widest);
+    let widest = WIDTHS.iter().copied().max().unwrap_or(0) * 60 * TICKS_PER_SEC;
+    let lo = center.saturating_sub(widest);
+    let hi = center.saturating_add(widest);
     let exact = |t: i64| time::parse_operand(operand(t).as_bytes(), f) == Some((t, 1, true));
     if !exact(lo) || !exact(hi) {
         return Err(format!("{name} of this row is outside the years 0 to 9999"));
@@ -297,7 +426,101 @@ impl State {
         }
     }
 
+    /// Something in it hides rows ([`crate::app::filtered`] of a tab).
+    pub fn filtered(&self) -> bool {
+        self.filters.iter().any(ColFilter::is_active)
+            || self.residual.is_some()
+            || self.focus.is_some()
+            || self.ioc.is_some()
+            || self.col_text.iter().any(|x| !x.trim().is_empty())
+            || self.tagged_only
+            || self.bad_only
+            || (self.search_filter && !self.search.is_empty())
+    }
+
+    /// Its detections filter among the results the tab has now.
+    fn focus_now(&self, t: &Tab) -> Option<Focus> {
+        let res = t.sigma.result.as_ref()?;
+        match self.focus.as_ref()? {
+            (Focus::Rule(_), id) => {
+                let id = id.as_ref()?;
+                let k = res.set.rules().iter().position(|x| x.id == *id)?;
+                Some(Focus::Rule(k as u32))
+            }
+            (f, _) => Some(f.clone()),
+        }
+    }
+
+    /// Its filters as a term of the tab's query, with the tags, detections,
+    /// column formats and display zone of now, as going back would give.
+    pub fn expr(&self, t: &Tab) -> Option<Expr> {
+        let mut all = t.terms_of(&self.filters, true);
+        all.extend(self.residual.clone().map(|q| crate::querybar::to_utc(t, q)));
+        let res = t.sigma.result.as_ref();
+        if self.search_filter && !self.search.is_empty() {
+            let sigma = res.and_then(|r| r.found_rows(&self.search));
+            all.push(crate::tab::search_term(&self.search, sigma.map(Arc::new)));
+        }
+        if self.tagged_only {
+            all.push(Expr::Rows(Arc::new(t.tag_set())));
+        }
+        if let Some(rows) = res.and_then(|r| r.col_text_rows(&self.col_text)) {
+            all.push(Expr::Rows(Arc::new(rows)));
+        }
+        if let (Some(res), Some(f)) = (res, self.focus_now(t)) {
+            let rows = Expr::Rows(Arc::new(res.focus_rows(&f)));
+            all.push(if self.focus_not {
+                Expr::Not(Box::new(rows))
+            } else {
+                rows
+            });
+        }
+        all.extend(self.ioc.as_ref().map(crate::iocs::Focus::expr));
+        if self.bad_only {
+            all.push(t.bad_term());
+        }
+        (!all.is_empty()).then_some(Expr::And(all))
+    }
+
+    /// Its filters in words, one per line.
+    fn describe(&self, t: &Tab) -> String {
+        let mut out = Vec::new();
+        let mut terms = t.terms_of(&self.filters, false);
+        terms.extend(self.residual.clone());
+        for x in terms {
+            out.extend(fhv_engine::query::print(&x, &t.table.columns, false));
+        }
+        if self.search_filter && !self.search.is_empty() {
+            out.push(format!("search: {}", self.search));
+        }
+        if self.tagged_only {
+            out.push("tagged rows".into());
+        }
+        for (name, text) in crate::sigma::COLUMNS.iter().zip(&self.col_text) {
+            if !text.trim().is_empty() {
+                out.push(format!("{name} contains {}", text.trim()));
+            }
+        }
+        if let (Some(res), Some(f)) = (&t.sigma.result, self.focus_now(t)) {
+            let not = if self.focus_not { "not " } else { "" };
+            out.push(format!("{not}{}", res.focus_label(&f)));
+        }
+        out.extend(self.ioc.as_ref().map(crate::iocs::Focus::chip_text));
+        if self.bad_only {
+            out.push("bad rows".into());
+        }
+        // A list of values can be very long.
+        for line in &mut out {
+            if let Some((i, _)) = line.char_indices().nth(200) {
+                line.truncate(i);
+                line.push('…');
+            }
+        }
+        out.join("\n")
+    }
+
     fn put(self, t: &mut Tab) {
+        let focus = self.focus_now(t);
         t.filters = self.filters;
         crate::querybar::set_residual(t, self.residual);
         t.search = self.search;
@@ -307,12 +530,6 @@ impl State {
         t.bad_only = self.bad_only;
         t.sort = self.sort;
         t.sigma_sort = self.sigma_sort;
-        let focus = self.focus.and_then(|(f, id)| match (f, &t.sigma.result) {
-            (Focus::Rule(_), Some(res)) => id
-                .and_then(|id| res.set.rules().iter().position(|x| x.id == id))
-                .map(|k| Focus::Rule(k as u32)),
-            (f, _) => Some(f),
-        });
         t.sigma.set_focus(focus);
         t.sigma.focus_not = self.focus_not && t.sigma.focus.is_some();
         t.iocs.focus = self.ioc;
@@ -419,10 +636,19 @@ pub enum Place {
     },
 }
 
+/// Does what was picked in the menu for `m`.
+pub fn open(t: &mut Tab, m: Moment, choice: Choice) {
+    match choice {
+        Choice::Open(pick) => enter(t, m, pick),
+        Choice::Other => t.around_ask = Some(Ask::new(t, Some(m))),
+    }
+}
+
 /// Shows the events around `m`. From a view that already is around a time
 /// only the moment changes: the filters added there stay, and *Back* still
-/// goes to the view before the first one.
-pub fn enter(t: &mut Tab, m: Moment, minutes: i64) {
+/// goes to the view before the first one. The filters kept are those of
+/// that view.
+pub fn enter(t: &mut Tab, m: Moment, pick: Pick) {
     let on = t
         .around
         .as_ref()
@@ -456,11 +682,13 @@ pub fn enter(t: &mut Tab, m: Moment, minutes: i64) {
         desc: false,
     }];
     t.sigma_sort = None;
+    t.around_ask = None;
     t.around = Some(Around {
         row: m.row,
         col: m.col,
         center: m.center,
-        minutes,
+        minutes: pick.minutes,
+        keep: pick.keep && back.state.filtered(),
         host,
         back,
     });
@@ -519,6 +747,7 @@ pub fn placed(t: &mut Tab) {
 /// selection and scroll position.
 pub fn back(t: &mut Tab) {
     let Some(a) = t.around.take() else { return };
+    t.around_ask = None;
     let b = *a.back;
     t.groups.levels.clear();
     t.sync_grouped_cols();
@@ -579,6 +808,8 @@ pub fn back(t: &mut Tab) {
 /// The analyst changed how column `c` is read: the same row, at the time
 /// it now has.
 pub fn kind_changed(t: &mut Tab, c: usize) {
+    // It is about a time read the old way.
+    t.around_ask = None;
     let Some(a) = t.around.as_mut().filter(|a| a.col == c) else {
         return;
     };
@@ -599,7 +830,11 @@ pub fn kind_changed(t: &mut Tab, c: usize) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Width(i64),
+    /// Asks for another width.
+    Other,
     Host(bool),
+    /// Only the events that match the filters of the view before, or all.
+    Keep(bool),
     /// Back to the row in the middle.
     Go,
     Back,
@@ -615,10 +850,15 @@ pub fn apply(t: &mut Tab, act: Action) {
             a.minutes = m;
             run(t, Place::Middle(keep));
         }
+        Action::Other => t.around_ask = Some(Ask::new(t, None)),
         Action::Host(on) => {
             if let Some(h) = &mut a.host {
                 h.on = on;
             }
+            run(t, Place::Middle(keep));
+        }
+        Action::Keep(on) => {
+            a.keep = on && a.back.state.filtered();
             run(t, Place::Middle(keep));
         }
         Action::Go => {
@@ -626,28 +866,118 @@ pub fn apply(t: &mut Tab, act: Action) {
             if t.view.position_of(row).is_some() {
                 run(t, Place::Middle(vec![row]));
             } else {
-                t.status = Some("The row is hidden by the filters added in this view".into());
+                t.status = Some("The row is hidden by the filters".into());
             }
         }
         Action::Back => back(t),
     }
 }
 
-/// Width the shortcut uses: the current one, else ± 5 minutes.
-pub fn width(t: Option<&Tab>) -> i64 {
-    t.and_then(|t| t.around.as_ref())
-        .map_or(DEFAULT_WIDTH, |a| a.minutes)
+/// The dialog that asks for a width.
+pub struct Ask {
+    /// The row to look around; None: the view shown gets the width.
+    moment: Option<Moment>,
+    text: String,
+    keep: bool,
+    /// There are filters to keep.
+    filtered: bool,
+    focused: bool,
+}
+
+impl Ask {
+    fn new(t: &Tab, moment: Option<Moment>) -> Ask {
+        let Offer { usual, filtered } = Offer::of(t);
+        let now = usual.minutes;
+        Ask {
+            moment,
+            text: width_text(if WIDTHS.contains(&now) { 60 } else { now }),
+            keep: usual.keep,
+            filtered,
+            focused: false,
+        }
+    }
+}
+
+pub fn ask_dialog(ctx: &egui::Context, t: &mut Tab) {
+    let Some(mut q) = t.around_ask.take() else {
+        return;
+    };
+    let center = match (q.moment, &t.around) {
+        (Some(m), _) => m.center,
+        (None, Some(a)) => a.center,
+        // The view it was about is gone.
+        (None, None) => return,
+    };
+    let tz = t.tz_display().clone();
+    let (mut go, mut cancel) = (false, false);
+    let mut width = parse_width(&q.text);
+    let open = widgets::Dialog::new("Events around this time", 340.0).show(ctx, |ui| {
+        ui.label("Before and after:");
+        let mut r = egui::TextEdit::singleline(&mut q.text)
+            .hint_text("1h, 90, 2d")
+            .desired_width(f32::INFINITY)
+            .show(ui);
+        if !std::mem::replace(&mut q.focused, true) {
+            r.response.request_focus();
+            // Typing replaces it.
+            let end = egui::text::CCursor::new(q.text.chars().count());
+            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), end);
+            r.state.cursor.set_char_range(Some(all));
+            r.state.store(ui.ctx(), r.response.id);
+        }
+        let enter = widgets::enter(ui, &r.response);
+        width = parse_width(&q.text);
+        match &width {
+            Ok(w) => {
+                let (lo, hi) = bounds(center, *w);
+                widgets::hint(
+                    ui,
+                    format!("from {}\nto {}", full_text(&tz, lo), full_text(&tz, hi)),
+                );
+            }
+            Err(why) => {
+                ui.colored_label(ui.visuals().warn_fg_color, why);
+            }
+        }
+        // The view shown has its own box.
+        if q.filtered && q.moment.is_some() {
+            ui.checkbox(&mut q.keep, KEEP)
+                .on_hover_text("show only the events that match them");
+        }
+        (go, cancel) = widgets::buttons(ui, "Show", width.is_ok());
+        go |= enter;
+        if enter && width.is_err() {
+            // Type again at once.
+            q.focused = false;
+        }
+    });
+    match width {
+        Ok(minutes) if go => match q.moment {
+            Some(m) => enter(
+                t,
+                m,
+                Pick {
+                    minutes,
+                    keep: q.keep,
+                },
+            ),
+            None => apply(t, Action::Width(minutes)),
+        },
+        _ if !open || cancel => {}
+        _ => t.around_ask = Some(q),
+    }
 }
 
 /// The submenu. It names the column and time used, and is disabled with
-/// the reason on hover when there is none. Returns the minutes picked.
+/// the reason on hover when there is none. With filters in force, each
+/// width is there twice: every event, or those that match.
 pub fn menu(
     ui: &mut Ui,
     m: &Result<Moment, String>,
     engine: &Engine,
     tz: &Display,
-    default: i64,
-) -> Option<i64> {
+    offer: Offer,
+) -> Option<Choice> {
     let m = match m {
         Ok(m) => m,
         Err(why) => {
@@ -659,29 +989,56 @@ pub fn menu(
     widgets::menu_button(ui, MENU, |ui| {
         let name = engine.table().columns.get(m.col).map_or("", String::as_str);
         widgets::menu_title(ui, &format!("{name}: {}", short_text(tz, m.center)));
-        for w in WIDTHS {
-            let key = if w == default {
-                widgets::cmd(ui.ctx(), KEY)
-            } else {
-                String::new()
-            };
-            let (lo, hi) = bounds(m.center, w);
-            let tip = format!(
-                "every event from {} to {}, whatever the filters; \"{BACK}\" brings them back",
-                full_text(tz, lo),
-                full_text(tz, hi)
-            );
-            let s = if w == 1 { "" } else { "s" };
-            if widgets::entry(ui, true, &format!("± {w} minute{s}"), &key, &tip) {
-                out = Some(w);
+        for keep in [false, true] {
+            if keep && !offer.filtered {
+                break;
             }
+            if keep {
+                ui.separator();
+            }
+            for minutes in widths(offer.usual.minutes) {
+                let pick = Pick { minutes, keep };
+                let key = if pick == offer.usual {
+                    widgets::cmd(ui.ctx(), KEY)
+                } else {
+                    String::new()
+                };
+                let (lo, hi) = bounds(m.center, minutes);
+                let (lo, hi) = (full_text(tz, lo), full_text(tz, hi));
+                let w = match minutes {
+                    1 => "1 minute".into(),
+                    m if WIDTHS.contains(&m) => format!("{m} minutes"),
+                    m => width_text(m),
+                };
+                let (label, tip) = if keep {
+                    (
+                        format!("± {w}, my filters kept"),
+                        format!("only the events that match your filters, from {lo} to {hi}"),
+                    )
+                } else {
+                    (
+                        format!("± {w}"),
+                        format!(
+                            "every event from {lo} to {hi}, whatever the filters; \"{BACK}\" \
+                             brings them back"
+                        ),
+                    )
+                };
+                if widgets::entry(ui, true, &label, &key, &tip) {
+                    out = Some(Choice::Open(pick));
+                }
+            }
+        }
+        ui.separator();
+        if widgets::entry(ui, true, OTHER, "", "type how long before and after") {
+            out = Some(Choice::Other);
         }
     });
     out
 }
 
 /// The disabled entry when no file is open.
-pub fn menu_off(ui: &mut Ui, m: &Result<Moment, String>) -> Option<i64> {
+pub fn menu_off(ui: &mut Ui, m: &Result<Moment, String>) -> Option<Choice> {
     if let Err(why) = m {
         widgets::entry(ui, false, MENU, "", why);
     }
@@ -689,7 +1046,8 @@ pub fn menu_off(ui: &mut Ui, m: &Result<Moment, String>) -> Option<i64> {
 }
 
 /// The marker at the start of the chip row: what the view is about, its
-/// width, the way back, the computer, and the rows without a time.
+/// width, the way back, whether the filters are kept, the computer, and the
+/// rows without a time.
 pub fn marker(ui: &mut Ui, t: &Tab, excluded: &str) -> Option<Action> {
     let a = t.around.as_ref()?;
     let th = crate::theme::current(ui.ctx());
@@ -717,24 +1075,34 @@ pub fn marker(ui: &mut Ui, t: &Tab, excluded: &str) -> Option<Action> {
                     .sense(egui::Sense::click()),
             )
             .on_hover_text(format!(
-                "Every event from {} to {} (both included) in {name}. Your filters are set \
-                 aside. Click: go to the row this view is about",
+                "{} from {} to {} (both included) in {name}. Your filters are {}. \
+                 Click: go to the row this view is about",
+                if a.keep { "Events" } else { "Every event" },
                 full_text(tz, lo),
-                full_text(tz, hi)
+                full_text(tz, hi),
+                if a.keep { "kept" } else { "set aside" }
             ));
         if r.clicked() {
             act = Some(Action::Go);
         }
-        for w in WIDTHS {
+        for w in widths(a.minutes) {
             let on = a.minutes == w;
-            let tip = format!("show {w} min before and after");
+            let text = width_text(w);
+            let tip = format!("show {text} before and after");
             if ui
-                .selectable_label(on, format!("± {w} min"))
+                .selectable_label(on, format!("± {text}"))
                 .on_hover_text(tip)
                 .clicked()
             {
                 act = Some(Action::Width(w));
             }
+        }
+        if ui
+            .selectable_label(false, "Other…")
+            .on_hover_text("type how long before and after")
+            .clicked()
+        {
+            act = Some(Action::Other);
         }
     });
     let keys = widgets::keys(ui.ctx(), Modifiers::COMMAND | Modifiers::SHIFT, KEY);
@@ -743,6 +1111,18 @@ pub fn marker(ui: &mut Ui, t: &Tab, excluded: &str) -> Option<Action> {
     ));
     if r.clicked() {
         act = Some(Action::Back);
+    }
+    if a.back.state.filtered() {
+        let mut on = a.keep;
+        let r = ui.checkbox(&mut on, KEEP).on_hover_ui(|ui| {
+            ui.label(format!(
+                "show only the events that match the filters of the previous view:\n{}",
+                a.back.state.describe(t)
+            ));
+        });
+        if r.changed() {
+            act = Some(Action::Keep(on));
+        }
     }
     if let Some(h) = &a.host {
         let col = &t.table.columns[h.col];
@@ -775,6 +1155,7 @@ pub struct Wanted {
     pub time: String,
     pub minutes: i64,
     pub same_computer: bool,
+    pub keep_filters: bool,
     pub state: State,
 }
 
@@ -803,12 +1184,13 @@ pub fn restore(t: &mut Tab) {
     });
     match m {
         Ok(m) => {
-            let minutes = if WIDTHS.contains(&w.minutes) {
+            let minutes = if (1..=MAX_WIDTH).contains(&w.minutes) {
                 w.minutes
             } else {
                 DEFAULT_WIDTH
             };
-            enter(t, m, minutes);
+            let keep = w.keep_filters;
+            enter(t, m, Pick { minutes, keep });
             if let Some(h) = t.around.as_mut().and_then(|a| a.host.as_mut()) {
                 h.on = w.same_computer;
             }
@@ -819,6 +1201,77 @@ pub fn restore(t: &mut Tab) {
             t.status = Some(format!(
                 "The view around a time was not restored, the one before it is shown: {e}"
             ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widths_as_typed() {
+        for (text, want) in [
+            ("90", 90),
+            (" 90 min ", 90),
+            ("1h", 60),
+            ("± 1 hour", 60),
+            ("1h30", 90),
+            ("1 h 30 min", 90),
+            ("1.5 h", 90),
+            ("0,5h", 30),
+            ("2 Days", 2880),
+            ("1d 2h 3m", 1563),
+            ("0h45", 45),
+            ("366d", MAX_WIDTH),
+        ] {
+            assert_eq!(parse_width(text), Ok(want), "{text}");
+        }
+        for text in [
+            "",
+            "±",
+            "h",
+            "0",
+            "-5",
+            "0.5",
+            "30s",
+            "1d2",
+            "30 1h",
+            "5 5",
+            "1h1h",
+            "1..5h",
+            "367d",
+            "99999999999999999999",
+            "1h é",
+            "1e3",
+            "nan",
+            "inf",
+        ] {
+            assert!(parse_width(text).is_err(), "{text}");
+        }
+        for m in [1, 59, 60, 61, 1440, 1441, 1500, MAX_WIDTH] {
+            assert_eq!(parse_width(&width_text(m)), Ok(m), "{}", width_text(m));
+        }
+        assert_eq!(width_text(90), "1 h 30 min");
+    }
+
+    /// The widest window at both ends of what a date can be is still one
+    /// the engine reads back exactly.
+    #[test]
+    fn a_wide_window_stops_at_the_first_and_last_year() {
+        let f = Fmt::default();
+        for text in [
+            "0000-01-01 01:00:00",
+            "9999-12-31 23:00:00",
+            "1601-01-01 00:00:00",
+        ] {
+            let c = time::parse(text.as_bytes(), f).unwrap();
+            let (lo, hi) = bounds(c, MAX_WIDTH);
+            assert!(lo <= c && c <= hi);
+            for t in [lo, hi] {
+                let read = time::parse_operand(operand(t).as_bytes(), f);
+                assert_eq!(read, Some((t, 1, true)), "{}", operand(t));
+            }
         }
     }
 }

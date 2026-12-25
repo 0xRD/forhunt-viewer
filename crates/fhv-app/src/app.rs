@@ -746,15 +746,15 @@ impl App {
         around::moment(&t.engine, t.ready(), row, t.file_col(t.grid.selected_col))
     }
 
-    /// Shows the events around the selected row (None: the usual width),
-    /// or says why it cannot.
-    fn around_selected(&mut self, minutes: Option<i64>) {
+    /// Shows the events around the selected row (None: as the shortcut
+    /// does), or says why it cannot.
+    fn around_selected(&mut self, choice: Option<around::Choice>) {
         let m = self.selected_moment();
         let Some(t) = self.tab() else { return };
         match m {
             Ok(m) => {
-                let w = minutes.unwrap_or(around::width(Some(t)));
-                around::enter(t, m, w);
+                let usual = around::Choice::Open(around::Offer::of(t).usual);
+                around::open(t, m, choice.unwrap_or(usual));
             }
             Err(why) => t.status = Some(format!("No events around this time: {why}")),
         }
@@ -1215,7 +1215,7 @@ impl App {
         }
         let m = self.selected_moment();
         let picked = match self.tab_ref() {
-            Some(t) => around::menu(ui, &m, &t.engine, &self.tz, around::width(Some(t))),
+            Some(t) => around::menu(ui, &m, &t.engine, &self.tz, around::Offer::of(t)),
             None => around::menu_off(ui, &m),
         };
         if picked.is_some() {
@@ -1802,7 +1802,7 @@ impl App {
                 if let Some(f) = &t.iocs.focus {
                     ioc_chip = chip(
                         ui,
-                        format!("{}IOC: {}", if f.not { "not " } else { "" }, f.label),
+                        f.chip_text(),
                         "",
                         f.not,
                         "rows that hold the IOCs picked in the IOCs tab. \
@@ -2242,9 +2242,9 @@ impl App {
                                     }
                                 }
                                 let m = around::moment(&t.engine, t.ready(), Some(row), Some(i));
-                                let w = around::width(Some(t));
-                                if let Some(w) = around::menu(ui, &m, &t.engine, &self.tz, w) {
-                                    look_around = m.ok().map(|m| (m, w));
+                                let o = around::Offer::of(t);
+                                if let Some(p) = around::menu(ui, &m, &t.engine, &self.tz, o) {
+                                    look_around = m.ok().map(|m| (m, p));
                                 }
                                 ui.separator();
                                 if widgets::item(ui, "Copy value") {
@@ -2311,8 +2311,8 @@ impl App {
             t.filters[c].filter_value(v, not);
             t.requery();
         }
-        if let Some((m, w)) = look_around {
-            around::enter(t, m, w);
+        if let Some((m, choice)) = look_around {
+            around::open(t, m, choice);
         }
         if let Some(f) = picked {
             match t.order.iter().position(|&c| c == f) {
@@ -2541,7 +2541,7 @@ impl App {
         let copy_default = self.settings.copy_format;
         let mut copy_as_headers = self.copy_as_headers;
         let (engine, view, tz) = (t.engine.clone(), t.view.clone(), &self.tz);
-        let around_width = around::width(Some(t));
+        let around_offer = around::Offer::of(t);
         let resp = {
             let mut filter_cell = |ui: &mut Ui, dc: usize, rect: egui::Rect| {
                 // Under the Sigma columns: a "contains" on their text (#44).
@@ -2755,8 +2755,8 @@ impl App {
                 let data_row =
                     crate::groups::pos_at(group_lines.as_deref(), row).and_then(|p| view.row_at(p));
                 let m = around::moment(&engine, ready, data_row, file_col(dc));
-                if let Some(w) = around::menu(ui, &m, &engine, tz, around_width) {
-                    cell_action = m.ok().map(|m| CellAction::Around(m, w));
+                if let Some(p) = around::menu(ui, &m, &engine, tz, around_offer) {
+                    cell_action = m.ok().map(|m| CellAction::Around(m, p));
                 }
                 ui.separator();
                 if let Some((fmt, headers)) =
@@ -2829,19 +2829,26 @@ impl App {
         if t.view.is_empty() && t.shown() && t.job.is_none() {
             let body = t.grid.body;
             let mut clear = false;
+            // Nothing to clear here: the filters from before hide the rows.
+            let only_kept = t.around.as_ref().is_some_and(|a| a.keep) && !filtered(t);
             ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
                 if t.table.row_count() == 0 {
                     widgets::placeholder(ui, "No rows", "The file has column names only.");
                 } else {
                     widgets::placeholder(ui, "No row matches the filters", "");
-                    let label = match t.around {
-                        Some(_) => "Clear the filters added here",
-                        None => "Show all rows",
+                    let label = if only_kept {
+                        "Show every event of this time"
+                    } else if t.around.is_some() {
+                        "Clear the filters added here"
+                    } else {
+                        "Show all rows"
                     };
                     ui.vertical_centered(|ui| clear = ui.button(label).clicked());
                 }
             });
-            if clear {
+            if clear && only_kept {
+                around::apply(t, around::Action::Keep(false));
+            } else if clear {
                 clear_filters(t);
             }
         }
@@ -2974,7 +2981,7 @@ impl App {
         let mut look_up = None;
         if let Some(a) = cell_action {
             match a {
-                CellAction::Around(m, minutes) => around::enter(t, m, minutes),
+                CellAction::Around(m, choice) => around::open(t, m, choice),
                 CellAction::Copy(fmt, headers) => {
                     let look = Self::look(&self.settings, ui.ctx());
                     let (def, delim) = (self.settings.copy_format, self.settings.copy_csv_delim);
@@ -3511,6 +3518,9 @@ impl App {
             }
         }
         self.goto_dialog(ctx);
+        if let Some(t) = self.tab() {
+            around::ask_dialog(ctx, t);
+        }
         self.note_dialog(ctx);
         if let Some(text) = &mut self.evidence_dlg {
             let (mut save, mut cancel) = (false, false);
@@ -4350,8 +4360,8 @@ impl NoteEdit {
 }
 
 enum CellAction {
-    /// Events around a time, minutes on each side.
-    Around(around::Moment, i64),
+    /// Events around a time.
+    Around(around::Moment, around::Choice),
     /// The selection: format (None: the default), with headers.
     Copy(Option<crate::copyfmt::Format>, bool),
     TagSelected,

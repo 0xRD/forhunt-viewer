@@ -5,6 +5,10 @@
 - **Check for updates** (Help menu): says if a newer version is out, what is new
   in it, and opens its download page. Nothing is installed by itself. *Check
   for updates at start*, off by default, is there and in Settings.
+- **Show events around this time** can keep the filters (#50): the menu has a second
+  set of widths, *my filters kept*, and *Keep my filters* above the grid switches
+  between them and every event. Without them it works as before, Ctrl+E included.
+  *Other duration…* takes any width up to a year: `90`, `1h30`, `2d`.
 - Links open the browser: *Open an issue* on the start page, and those of the
   detection rules and their sources did nothing. If no browser opens, the
   address is shown, to copy.

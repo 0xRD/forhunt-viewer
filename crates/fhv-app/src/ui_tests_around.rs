@@ -12,7 +12,7 @@ use fhv_engine::filter::Op;
 use fhv_engine::time;
 
 use crate::app::App;
-use crate::around::{self, Action};
+use crate::around::{self, Action, Pick};
 use crate::settings::Settings;
 use crate::tab::{DC_FIRST, Tab};
 
@@ -57,9 +57,13 @@ fn rows(h: &H) -> Vec<u32> {
 }
 
 fn go(h: &mut H, row: u32, col: usize, minutes: i64) {
+    enter(h, row, col, minutes, false);
+}
+
+fn enter(h: &mut H, row: u32, col: usize, minutes: i64, keep: bool) {
     let t = tab(h);
     let m = around::moment(&t.engine, true, Some(row), Some(col)).unwrap();
-    around::enter(t, m, minutes);
+    around::enter(t, m, Pick { minutes, keep });
     idle(h);
 }
 
@@ -506,6 +510,241 @@ fn again_from_inside_and_added_filters() {
     assert!(h.state().tabs[0].around.is_none());
 }
 
+/// Rows of `v` with EventId 4624 in [`events`].
+fn id_4624(v: Vec<u32>) -> Vec<u32> {
+    v.into_iter().filter(|r| r * 7 % 240 % 3 == 0).collect()
+}
+
+/// The filters in force can apply in the window too (#50).
+#[test]
+fn the_filters_can_be_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = open(dir.path(), &events());
+    let t = tab(&mut h);
+    t.filters[1].filter_value("4624".into(), false);
+    t.sort = vec![SortKey { col: 3, desc: true }];
+    t.requery();
+    idle(&mut h);
+    let keep = |h: &H| {
+        let t = &h.state().tabs[0];
+        let s = serde_json::to_string(&crate::session::capture(t)).unwrap();
+        (s, rows(h), t.grid.selected, t.grid.top)
+    };
+    let r = rows(&h)[20];
+    tab(&mut h).grid.selected = Some(20);
+    h.run_steps(2);
+    let before = keep(&h);
+
+    enter(&mut h, r, 0, 30, true);
+    assert_eq!(rows(&h), id_4624(expected(r, 30)), "in time order");
+    assert_eq!(selected_row(&h), Some(r));
+    // They are not filters of this view: no chip, nothing to clear.
+    assert!(h.query_by_label("Clear filters").is_none());
+    // The marker says it, names them, and switches.
+    hover_label(&mut h, around::KEEP);
+    h.get_by_label_contains("EventId in (4624)");
+    h.get_by_label(around::KEEP).click();
+    h.run_steps(2);
+    idle(&mut h);
+    assert_eq!(rows(&h), expected(r, 30));
+    h.get_by_label(around::KEEP).click();
+    h.run_steps(2);
+    idle(&mut h);
+    assert_eq!(rows(&h), id_4624(expected(r, 30)));
+
+    // With filters added here, a width and another row.
+    let t = tab(&mut h);
+    t.filters[1].filter_value("4624".into(), true);
+    t.requery();
+    idle(&mut h);
+    assert!(rows(&h).is_empty(), "both apply");
+    h.get_by_label("Clear the filters added here").click();
+    h.run_steps(2);
+    idle(&mut h);
+    act(&mut h, Action::Width(5));
+    assert_eq!(rows(&h), id_4624(expected(r, 5)));
+    let r2 = *rows(&h).last().unwrap();
+    let line = rows(&h).len() as u64 - 1;
+    tab(&mut h).grid.selected = Some(line);
+    key(&mut h, Modifiers::COMMAND, around::KEY);
+    assert_eq!(rows(&h), id_4624(expected(r2, 5)), "still kept");
+    act(&mut h, Action::Back);
+    assert_eq!(keep(&h), before);
+}
+
+#[test]
+fn kept_filters_follow_tags_and_time_zone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = open(dir.path(), &events());
+    let near = expected(90, 5);
+    let t = tab(&mut h);
+    t.toggle_tag(90);
+    t.toggle_tag(near[0]);
+    t.tagged_only = true;
+    t.requery();
+    idle(&mut h);
+    enter(&mut h, 90, 0, 5, true);
+    assert_eq!(rows(&h), [near[0], 90]);
+    tab(&mut h).toggle_tag(near[1]);
+    idle(&mut h);
+    assert_eq!(rows(&h), [near[0], near[1], 90]);
+    act(&mut h, Action::Back);
+
+    // The search and a time as written in the display zone.
+    let t = tab(&mut h);
+    t.tagged_only = false;
+    t.search = "ws-01".into();
+    t.search_filter = true;
+    t.filters[0].conds = vec![Op::Ge("2024-03-01 01:00:00".into())];
+    t.requery();
+    idle(&mut h);
+    let all = expected(0, 240);
+    let from = |k: usize| -> Vec<u32> { all[k..].iter().copied().step_by(2).collect() };
+    let center = all[120];
+    enter(&mut h, center, 0, 30, true);
+    assert_eq!(rows(&h), from(120)[..=30]);
+    // 01:00 in Paris is 00:00 UTC, before the window.
+    h.state_mut().set_tz("Europe/Paris");
+    idle(&mut h);
+    assert_eq!(rows(&h), from(60)[..=60]);
+}
+
+/// A row the kept filters leave out, alone: the way out is not "clear".
+#[test]
+fn nothing_matches_the_kept_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = "TimeCreated,User\n2024-03-01 00:00:00,ann\n2024-03-01 09:00:00,bob\n";
+    let mut h = open(dir.path(), csv);
+    let t = tab(&mut h);
+    t.filters[1].filter_value("ann".into(), false);
+    t.requery();
+    idle(&mut h);
+    enter(&mut h, 1, 0, 5, true);
+    assert!(rows(&h).is_empty());
+    h.get_by_label("Show every event of this time").click();
+    h.run_steps(2);
+    idle(&mut h);
+    assert_eq!(rows(&h), [1]);
+    act(&mut h, Action::Back);
+    assert_eq!(rows(&h), [0]);
+}
+
+#[test]
+fn the_menu_offers_to_keep_filters_when_there_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = open(dir.path(), &events());
+    let menu = |h: &mut H| {
+        let p = cell(h, 6, 3);
+        click_at(h, p, PointerButton::Secondary);
+        hover_label(h, around::MENU);
+    };
+    menu(&mut h);
+    h.get_by_label_contains("± 5 minutes");
+    assert!(h.query_by_label_contains("my filters kept").is_none());
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    key(&mut h, Modifiers::NONE, Key::Escape);
+    // Nothing to keep: no box, even if asked for.
+    enter(&mut h, 6, 0, 5, true);
+    assert!(h.query_by_label(around::KEEP).is_none());
+    assert!(!h.state().tabs[0].around.as_ref().unwrap().keep);
+    act(&mut h, Action::Back);
+
+    let t = tab(&mut h);
+    t.filters[1].filter_value("4624".into(), false);
+    t.grid.top = 0.0;
+    t.requery();
+    idle(&mut h);
+    let r = rows(&h)[6];
+    menu(&mut h);
+    let p = h
+        .get_by_label_contains("± 1 minute, my filters kept")
+        .rect();
+    click_at(&mut h, p.center(), PointerButton::Primary);
+    idle(&mut h);
+    assert_eq!(rows(&h), id_4624(expected(r, 1)));
+    act(&mut h, Action::Back);
+    // The shortcut shows every event, unless the view shown does not.
+    key(&mut h, Modifiers::COMMAND, around::KEY);
+    assert_eq!(rows(&h), expected(r, 5));
+}
+
+/// Types `text` in the dialog of another width and presses Enter.
+fn type_width(h: &mut H, text: &str) {
+    h.run_steps(3);
+    // The text there is selected: typing replaces it.
+    h.event(egui::Event::Text(text.into()));
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    idle(h);
+}
+
+#[test]
+fn another_duration() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = open(dir.path(), &events());
+    let t = tab(&mut h);
+    t.filters[1].filter_value("4624".into(), false);
+    t.requery();
+    idle(&mut h);
+    let before = rows(&h);
+    let r = before[6];
+    let p = cell(&h, 6, 3);
+    click_at(&mut h, p, PointerButton::Secondary);
+    hover_label(&mut h, around::MENU);
+    let p = h.get_by_label_contains(around::OTHER).rect().center();
+    click_at(&mut h, p, PointerButton::Primary);
+    h.run_steps(3);
+    assert_eq!(rows(&h), before, "nothing before it is typed");
+    // An hour is what it offers.
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    idle(&mut h);
+    assert_eq!(rows(&h), expected(r, 60));
+    assert_eq!(selected_row(&h), Some(r));
+    h.get_by_label("± 1 h");
+
+    // From the marker; what cannot be read says so and stays open.
+    h.get_by_label("Other…").click();
+    type_width(&mut h, "soon");
+    h.get_by_label_contains("Type minutes, hours or days");
+    assert_eq!(rows(&h), expected(r, 60));
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().tabs[0].around_ask.is_none());
+    h.get_by_label("Other…").click();
+    type_width(&mut h, "0h12");
+    assert_eq!(rows(&h), expected(r, 12));
+    h.get_by_label("± 12 min");
+    assert!(h.query_by_label("± 1 h").is_none());
+    act(&mut h, Action::Keep(true));
+    assert_eq!(rows(&h), id_4624(expected(r, 12)));
+    // The shortcut and a session keep the width.
+    let json = serde_json::to_string(&crate::session::capture(&h.state().tabs[0])).unwrap();
+    key(&mut h, Modifiers::COMMAND, around::KEY);
+    assert_eq!(rows(&h), id_4624(expected(r, 12)));
+    act(&mut h, Action::Back);
+    assert_eq!(rows(&h), before);
+    let s: crate::session::Session = serde_json::from_str(&json).unwrap();
+    crate::session::apply(tab(&mut h), &s);
+    idle(&mut h);
+    idle(&mut h);
+    assert_eq!(rows(&h), id_4624(expected(r, 12)));
+
+    // The box of the dialog keeps the filters.
+    act(&mut h, Action::Back);
+    let t = tab(&mut h);
+    let m = around::moment(&t.engine, true, Some(r), None).unwrap();
+    around::open(t, m, around::Choice::Other);
+    h.run_steps(3);
+    h.get_by_label(around::KEEP).click();
+    h.run_steps(2);
+    h.get_by_label("Show").click();
+    h.run_steps(3);
+    idle(&mut h);
+    assert_eq!(rows(&h), id_4624(expected(r, 60)));
+}
+
 #[test]
 fn only_the_same_computer() {
     let dir = tempfile::tempdir().unwrap();
@@ -600,6 +839,15 @@ fn sessions_keep_both_views() {
     let mut h = load(&json, &csv);
     assert_eq!(rows(&h), inside);
     assert_eq!(selected_row(&h), Some(r));
+    // The choice to keep the filters too; without it, every event.
+    act(&mut h, Action::Keep(true));
+    let kept = rows(&h);
+    assert_eq!(kept, id_4624(inside.clone()));
+    assert!(kept.len() < inside.len());
+    let json2 = serde_json::to_string(&crate::session::capture(&h.state().tabs[0])).unwrap();
+    assert!(!json.contains("keep_filters") && json2.contains("keep_filters"));
+    let mut h = load(&json2, &csv);
+    assert_eq!(rows(&h), kept);
     act(&mut h, Action::Back);
     assert_eq!(rows(&h), before);
 
