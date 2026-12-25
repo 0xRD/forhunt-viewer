@@ -195,20 +195,13 @@ impl Net {
     }
 
     fn agent(&self) -> ureq::Agent {
-        use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-        // The OS certificate store, as for the Sigma rules (D-105).
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .root_certs(RootCerts::PlatformVerifier)
-            .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .build();
         ureq::Agent::config_builder()
-            .tls_config(tls)
+            .tls_config(crate::net::tls())
             .https_only(self.https_only)
             .http_status_as_error(false)
             // The key would go to wherever a redirect points.
             .max_redirects(0)
-            .user_agent(concat!("forhunt-viewer/", env!("CARGO_PKG_VERSION")))
+            .user_agent(crate::net::USER_AGENT)
             .timeout_connect(Some(self.timeout))
             .timeout_global(Some(self.timeout))
             .build()
@@ -563,7 +556,7 @@ fn ask(
     };
     let resp = match req.header("Accept", "application/json").call() {
         Ok(r) => r,
-        Err(e) => return Answer::Again(net_error(&e)),
+        Err(e) => return Answer::Again(crate::net::error(&e)),
     };
     let status = resp.status().as_u16();
     let retry = resp
@@ -578,7 +571,7 @@ fn ask(
         .read_to_vec()
     {
         Ok(b) => b,
-        Err(e) => return Answer::Again(net_error(&e)),
+        Err(e) => return Answer::Again(crate::net::error(&e)),
     };
     match status {
         200 => match s {
@@ -601,28 +594,12 @@ fn ask(
     }
 }
 
-/// A network failure in words, without the request.
-fn net_error(e: &ureq::Error) -> String {
-    match e {
-        ureq::Error::Timeout(_) => "no answer in time".into(),
-        ureq::Error::HostNotFound => "host not found: no network?".into(),
-        ureq::Error::ConnectionFailed => "no connection".into(),
-        ureq::Error::BodyExceedsLimit(_) => "the answer is too large".into(),
-        ureq::Error::Io(e) => format!("network error: {}", e.kind()),
-        ureq::Error::Tls(_) => "the secure connection failed".into(),
-        _ => "network error".into(),
-    }
-}
-
 /// Text of an answer, fit for one line: short, no control characters, no
 /// marks that reorder the text around them.
 fn clean(s: Option<String>) -> String {
     s.unwrap_or_default()
         .chars()
-        .filter(|&c| {
-            !c.is_control()
-                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-        })
+        .filter(|&c| crate::net::printable(c))
         .take(120)
         .collect()
 }

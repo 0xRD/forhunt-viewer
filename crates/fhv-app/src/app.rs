@@ -254,6 +254,10 @@ pub struct App {
     pub(crate) sigma: crate::sigma::Library,
     /// IOCs tabs: which is in front, lookups, keys.
     pub(crate) iocs: crate::iocs_app::State,
+    /// Newer release, looked for on a click or at start (D-139).
+    pub(crate) updates: crate::update::State,
+    /// Opens a web page (tests: records it).
+    pub(crate) browse: fn(&str) -> std::io::Result<()>,
     /// Hidden (env FHV_AUTO_DETECT, `=settings` also opens the rules
     /// settings): run detection on the first tab once it
     /// is ready and select its first detected row (screenshots, timing).
@@ -265,7 +269,11 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> App {
-        App::with(cc, files, Settings::load(), dirs().cache)
+        let mut app = App::with(cc, files, Settings::load(), dirs().cache);
+        if app.settings.check_updates {
+            app.updates.check(&cc.egui_ctx);
+        }
+        app
     }
 
     /// With explicit settings and cache directory (tests).
@@ -288,6 +296,8 @@ impl App {
             active: 0,
             tz: tz::Display::new(&settings.tz),
             iocs: crate::iocs_app::State::new(&settings.lookups),
+            updates: crate::update::State::new(),
+            browse: crate::browser::open,
             settings,
             cache_dir,
             cache_size: None,
@@ -1032,7 +1042,18 @@ impl App {
                 if widgets::item(ui, "Keyboard shortcuts") {
                     self.help = true;
                 }
+                let tip = "asks GitHub for the latest release; nothing is installed";
+                if widgets::entry(ui, true, "Check for updates…", "", tip) {
+                    self.updates.open = true;
+                    self.updates.check(ui.ctx());
+                }
             });
+            if let Some(v) = self.updates.newer().map(|r| r.version) {
+                let b = ui.button(format!("Version {v} available"));
+                self.updates.open |= b
+                    .on_hover_text("what is new, and where to get it")
+                    .clicked();
+            }
         });
     }
 
@@ -4146,10 +4167,18 @@ fn filter_values(ui: &mut Ui, f: &mut ColFilter, fe: &mut FilterEdit) -> bool {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new(fmt_n(*n)).weak());
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            let r = ui.add(egui::Checkbox::new(
+                            // A row extends by default: over the count, and the
+                            // window would widen to fit the value.
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            let mut r = ui.add(egui::Checkbox::new(
                                 &mut fe.checked[i],
                                 egui::AtomExt::atom_shrink(label.as_str(), true),
                             ));
+                            if r.intrinsic_size()
+                                .is_some_and(|s| s.x > r.rect.width() + 0.5)
+                            {
+                                r = r.on_hover_text(label.as_str());
+                            }
                             fe.touched |= r.changed();
                             let name = format!("{label}   ({})", fmt_n(*n));
                             ui.ctx().accesskit_node_builder(r.id, |n| n.set_label(name));
@@ -4856,6 +4885,7 @@ impl eframe::App for App {
         let mut running = self.poll_conversions();
         running |= self.sigma.poll(&self.settings.sigma);
         running |= self.poll_iocs();
+        self.updates.poll();
         let mut clips = Vec::new();
         for t in &mut self.tabs {
             running |= t.poll(&tz);
@@ -4967,6 +4997,9 @@ impl eframe::App for App {
         self.export_window(&ctx);
         self.small_dialogs(&ctx);
         self.leave_dialog(&ctx);
+        if self.updates.window(&ctx, &mut self.settings) {
+            self.settings.save();
+        }
         if crate::rules::window(
             &ctx,
             &mut self.rules_dlg,
@@ -4981,7 +5014,7 @@ impl eframe::App for App {
 
         let lib = &mut self.sigma;
         let (keys, fields) = (&mut self.iocs.keys, &mut self.iocs.fields);
-        let mut sigma_changed = false;
+        let mut settings_changed = false;
         let mut clear_cache = false;
         let (cache_dir, cache_size) = (&self.cache_dir, &mut self.cache_size);
         if !self.appearance.settings_open {
@@ -4990,10 +5023,10 @@ impl eframe::App for App {
         self.appearance
             .settings_window(&ctx, &mut self.settings, &mut |ui, s, page| match page {
                 crate::appearance::Page::Rules => {
-                    sigma_changed |= crate::sigma_ui::settings(ui, &mut s.sigma, lib);
+                    settings_changed |= crate::sigma_ui::settings(ui, &mut s.sigma, lib);
                 }
                 crate::appearance::Page::Lookups => {
-                    sigma_changed |= crate::iocs::settings(ui, &mut s.lookups, keys, fields);
+                    settings_changed |= crate::iocs::settings(ui, &mut s.lookups, keys, fields);
                 }
                 _ => {
                     widgets::section(ui, "Index cache");
@@ -5012,6 +5045,9 @@ impl eframe::App for App {
                     {
                         clear_cache = true;
                     }
+                    ui.separator();
+                    widgets::section(ui, "Updates");
+                    settings_changed |= crate::update::at_start(ui, s);
                 }
             });
         if clear_cache {
@@ -5021,8 +5057,16 @@ impl eframe::App for App {
                 t.status = Some(format!("Cleared {} of cache", fmt_bytes(freed)));
             }
         }
-        if sigma_changed {
+        if settings_changed {
             self.settings.save();
+        }
+        for url in crate::browser::asked(&ctx) {
+            if let Err(e) = (self.browse)(&url) {
+                self.say_error(format!(
+                    "The browser did not open ({e}). The page is:\n{url}"
+                ));
+                ctx.request_repaint();
+            }
         }
         if let Some((_, ui_ms, _)) = &mut self.bench
             && self

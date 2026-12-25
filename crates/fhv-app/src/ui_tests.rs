@@ -361,6 +361,43 @@ fn value_list_selects_exact_values() {
     assert_eq!(h.state().tabs[0].view.len(), 750);
 }
 
+/// A value longer than the filter window is cut before its count (it was
+/// drawn over it, and widened the window); hovering it shows more of it.
+#[test]
+fn long_values_leave_room_for_their_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("scripts.csv");
+    let long = "Get-ChildItem -Path $env:TEMP | Where-Object { $_.Length -gt 0 };".repeat(3);
+    let mut s = String::from("n,Script\n");
+    for i in 0..1000u32 {
+        s.push_str(&format!("{i},{}\n", if i < 13 { "prompt" } else { &long }));
+    }
+    std::fs::write(&file, s).unwrap();
+    let mut h = harness(dir.path(), &file);
+    wait(&mut h, idle);
+    h.state_mut().open_filter_editor(1);
+    h.run_steps(5);
+    let name = format!("{long}   (987)");
+    let value = h.get_by_label(&name).rect();
+    let count = h.get_by_label("987").rect();
+    let short = h.get_by_label("13").rect();
+    assert!(value.right() <= count.left(), "{value:?} over {count:?}");
+    assert!((count.right() - short.right()).abs() < 1.0, "not aligned");
+    assert!(count.right() - value.left() <= 400.0, "window widened");
+
+    let tip = |h: &Harness<'static, App>| h.query_all_by_label(long.as_str()).count();
+    let before = tip(&h);
+    h.get_by_label(&name).hover();
+    for _ in 0..200 {
+        h.step();
+        if tip(&h) > before {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("no tooltip with the whole value");
+}
+
 /// "≠ this value" from a cell drops exactly that value (not its case
 /// variants: excluding "admin" used to hide "Admin" and "ADMIN" too), and
 /// "= this value" narrows the selection; sessions keep the selection.

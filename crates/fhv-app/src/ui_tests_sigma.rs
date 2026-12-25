@@ -745,3 +745,48 @@ fn around_a_detection_and_back() {
         assert_eq!(state(&h), before);
     }
 }
+
+thread_local! {
+    static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+fn record(url: &str) -> std::io::Result<()> {
+    OPENED.with_borrow_mut(|o| o.push(url.into()));
+    Ok(())
+}
+
+/// eframe itself opens none here.
+#[test]
+fn links_of_the_rule_sources_open_the_browser() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = forhunt_csv(dir.path());
+    let mut h = harness_with(dir.path(), &file, settings_with(&rules_dir(dir.path())));
+    h.state_mut().browse = record;
+    wait(&mut h, "rules", |a| a.sigma.ready().is_some());
+    h.state_mut().open_rules_settings();
+    h.run_steps(4);
+    let source = &crate::sigma::CATALOG[0];
+    h.get_by_label(source.name).click();
+    h.run_steps(3);
+    assert_eq!(OPENED.take(), [source.home]);
+}
+
+#[test]
+fn the_start_page_link_opens_and_a_failure_gives_the_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let mut h = Harness::builder()
+        .with_size([1400.0, 1600.0])
+        .build_eframe(move |cc| App::with(cc, vec![], Settings::default(), cache.clone()));
+    h.state_mut().browse = record;
+    h.run_steps(3);
+    h.get_by_label("Open an issue").click();
+    h.run_steps(3);
+    let page = "https://github.com/0xRD/forhunt-viewer/issues/new";
+    assert_eq!(OPENED.take(), [page], "once");
+
+    h.state_mut().browse = |_| Err(std::io::Error::other("no browser"));
+    h.get_by_label("Open an issue").click();
+    h.run_steps(3);
+    h.get_by_label_contains(&format!("(no browser). The page is:\n{page}"));
+}
