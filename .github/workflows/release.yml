@@ -10,6 +10,8 @@ name: Release
 #     only on a manual run with "macos" ticked
 #   Windows x86_64: .msi (Open with entries) + portable .zip
 # Each file gets a .sha256; SHA256SUMS lists them all.
+# The release notes are the version's section of CHANGELOG.md: without one, a
+# release stops before anything is built.
 
 on:
   push:
@@ -57,6 +59,10 @@ jobs:
             esac
           fi
           echo "MSI_VER=${ver}" >> "$GITHUB_ENV"
+      - name: Release notes (in CHANGELOG.md)
+        if: env.DRY_RUN != 'true'
+        shell: bash
+        run: bash scripts/release-notes.sh "$VER"
       - uses: dtolnay/rust-toolchain@1.97.0
         with:
           targets: ${{ matrix.target }}
@@ -104,8 +110,10 @@ jobs:
           Compress-Archive -Path "stage\$name" -DestinationPath "dist\$name.zip"
           dotnet tool install --global wix --version 5.0.2
           $wix = Join-Path $env:USERPROFILE ".dotnet\tools\wix.exe"
+          & $wix extension add --global WixToolset.UI.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "wix extension add failed" }
           $bin = (Resolve-Path "stage\$name").Path
-          & $wix build -arch x64 -d "Version=$env:MSI_VER" -d "BinDir=$bin" packaging\windows\forhunt-viewer.wxs -o "dist\$name.msi"
+          & $wix build -arch x64 -ext WixToolset.UI.wixext -d "Version=$env:MSI_VER" -d "BinDir=$bin" packaging\windows\forhunt-viewer.wxs -o "dist\$name.msi"
           if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
           Get-ChildItem dist -File | Where-Object { $_.Name -notlike "*.sha256" -and $_.Name -notlike "*.wixpdb" } | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
@@ -128,6 +136,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -141,6 +150,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          bash scripts/release-notes.sh "$TAG" > "$RUNNER_TEMP/notes.md"
           pre=""; case "$TAG" in *-*) pre="--prerelease";; esac
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "forhunt-viewer $TAG" $pre --notes "Unsigned builds. macOS (Apple Silicon): first launch is blocked; open System Settings > Privacy & Security > Open Anyway (or see the README). Windows: More info > Run anyway. See the README and docs/GUIDE.md for install and Open With setup. SHA-256 of every file in SHA256SUMS."
+            --title "forhunt-viewer $TAG" $pre --notes-file "$RUNNER_TEMP/notes.md"

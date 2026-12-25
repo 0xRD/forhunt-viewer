@@ -493,15 +493,9 @@ impl<R: Read> Read for Counting<R> {
 }
 
 fn agent() -> ureq::Agent {
-    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    let tls = TlsConfig::builder()
-        .provider(TlsProvider::Rustls)
-        .root_certs(RootCerts::PlatformVerifier)
-        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .build();
     ureq::Agent::config_builder()
-        .tls_config(tls)
-        .user_agent(concat!("forhunt-viewer/", env!("CARGO_PKG_VERSION")))
+        .tls_config(crate::net::tls())
+        .user_agent(crate::net::USER_AGENT)
         .timeout_connect(Some(std::time::Duration::from_secs(30)))
         .timeout_global(Some(std::time::Duration::from_secs(900)))
         .build()
