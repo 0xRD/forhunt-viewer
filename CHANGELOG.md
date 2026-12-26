@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 (2026-12-26)
 
 - **Check for updates** (Help menu): says if a newer version is out, what is new
   in it, and opens its download page. Nothing is installed by itself. *Check
