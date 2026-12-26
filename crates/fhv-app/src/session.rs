@@ -163,7 +163,7 @@ pub struct AroundSer {
     pub minutes: i64,
     #[serde(default)]
     pub same_computer: bool,
-    /// The filters of the view before apply too (absent before 0.13.2).
+    /// The filters of the view before apply too (absent before 0.14.0).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_filters: bool,
     #[serde(default)]
