@@ -268,10 +268,26 @@ pub struct Tab {
     )>,
     /// The view is every event around a row's time.
     pub around: Option<crate::around::Around>,
+    /// The width being typed for one.
+    pub around_ask: Option<crate::around::Ask>,
     /// The one a loaded session had, until the file is indexed.
     pub around_wanted: Option<Box<crate::around::Wanted>>,
     /// What to select and scroll to when the rows asked for are shown.
     pub(crate) place: Option<crate::around::Place>,
+}
+
+/// Rows that hold the search text, in a cell or (`sigma`) in the Sigma
+/// columns (#44).
+pub(crate) fn search_term(text: &str, sigma: Option<Arc<RoaringBitmap>>) -> Expr {
+    let pred = Expr::Pred(Pred {
+        target: Target::Any,
+        op: Op::Contains(text.to_string()),
+        case_sensitive: false,
+    });
+    match sigma {
+        Some(rows) => Expr::Or(vec![pred, Expr::Rows(rows)]),
+        None => pred,
+    }
 }
 
 /// Width a time column opens with, until its first value is read.
@@ -398,6 +414,7 @@ impl Tab {
             excluded: HashMap::new(),
             num_cache: Default::default(),
             around: None,
+            around_ask: None,
             around_wanted: None,
             place: None,
         })
@@ -568,21 +585,18 @@ impl Tab {
         let mut all = self.column_terms(true);
         if let Some(a) = &self.around {
             all.push(a.expr());
+            if a.keep {
+                all.extend(a.back.state.expr(self));
+            }
         }
         if let Some(q) = &self.query.residual {
             all.push(crate::querybar::to_utc(self, q.clone()));
         }
         if self.search_filter && !self.search.is_empty() {
-            let pred = Expr::Pred(Pred {
-                target: Target::Any,
-                op: Op::Contains(self.search.clone()),
-                case_sensitive: false,
-            });
-            // The Sigma columns too (#44).
-            all.push(match self.sigma.find_rows(&self.search) {
-                Some(rows) => Expr::Or(vec![pred, Expr::Rows(rows)]),
-                None => pred,
-            });
+            all.push(search_term(
+                &self.search,
+                self.sigma.find_rows(&self.search),
+            ));
         }
         if self.tagged_only {
             all.push(Expr::Rows(Arc::new(self.tag_set())));
@@ -599,21 +613,37 @@ impl Tab {
         }
         all.extend(self.iocs.filter());
         if self.bad_only {
-            // Not cached yet (e.g. "bad rows only" restored by a session
-            // before the toolbar asked): compute it, never drop the term.
-            all.push(Expr::Rows(match &self.bad {
-                Some(b) => b.clone(),
-                None => Arc::new(self.compute_bad_rows()),
-            }));
+            all.push(self.bad_term());
         }
         (!all.is_empty()).then_some(Expr::And(all))
+    }
+
+    /// Rows that do not parse. Not cached yet (e.g. "bad rows only"
+    /// restored by a session before the toolbar asked): computed, never
+    /// dropped.
+    pub(crate) fn bad_term(&self) -> Expr {
+        Expr::Rows(match &self.bad {
+            Some(b) => b.clone(),
+            None => Arc::new(self.compute_bad_rows()),
+        })
+    }
+
+    /// The rows shown depend on the tags: ask again when they change.
+    pub fn filters_on_tags(&self) -> bool {
+        let kept = self.around.as_ref().filter(|a| a.keep);
+        self.tagged_only || kept.is_some_and(|a| a.back.state.tagged_only)
     }
 
     /// The column filters as ANDed terms, time operands rewritten to UTC
     /// when `utc` (D-038), else as the analyst wrote them.
     pub fn column_terms(&self, utc: bool) -> Vec<Expr> {
+        self.terms_of(&self.filters, utc)
+    }
+
+    /// The same for other column filters of this file.
+    pub fn terms_of(&self, filters: &[ColFilter], utc: bool) -> Vec<Expr> {
         let mut all = Vec::new();
-        for (c, f) in self.filters.iter().enumerate() {
+        for (c, f) in filters.iter().enumerate() {
             let time_order = match self.kind(c) {
                 Kind::Time(o) => Some(o),
                 _ => None,
@@ -1437,7 +1467,7 @@ impl Tab {
         self.tags.insert(row, text);
         self.tags_unsaved = true;
         self.rows_key = None;
-        if self.tagged_only {
+        if self.filters_on_tags() {
             self.requery();
         }
     }
@@ -1458,7 +1488,7 @@ impl Tab {
             self.tags.insert(row, String::new());
         }
         self.rows_key = None;
-        if self.tagged_only {
+        if self.filters_on_tags() {
             self.requery();
         }
     }
@@ -1511,7 +1541,7 @@ impl Tab {
             ));
         }
         self.rows_key = None;
-        if self.tagged_only {
+        if self.filters_on_tags() {
             self.requery();
         }
     }

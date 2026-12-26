@@ -54,6 +54,8 @@ pub struct Settings {
     pub sigma: crate::sigma::SigmaSettings,
     /// Lookups of IOCs (never the keys: those are in the OS store).
     pub lookups: crate::lookup::LookupSettings,
+    /// Ask GitHub for a newer release at start (D-139).
+    pub check_updates: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -116,6 +118,7 @@ impl Default for Settings {
             group_sort: fhv_engine::group::GroupSort::CountDesc,
             sigma: Default::default(),
             lookups: Default::default(),
+            check_updates: false,
         }
     }
 }

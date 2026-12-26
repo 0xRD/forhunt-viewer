@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- **Check for updates** (Help menu): says if a newer version is out, what is new
+  in it, and opens its download page. Nothing is installed by itself. *Check
+  for updates at start*, off by default, is there and in Settings.
+- **Show events around this time** can keep the filters (#50): the menu has a second
+  set of widths, *my filters kept*, and *Keep my filters* above the grid switches
+  between them and every event. Without them it works as before, Ctrl+E included.
+  *Other duration…* takes any width up to a year: `90`, `1h30`, `2d`.
+- Links open the browser: *Open an issue* on the start page, and those of the
+  detection rules and their sources did nothing. If no browser opens, the
+  address is shown, to copy.
+- When the window cannot be opened (no OpenGL 2.0, as in some virtual machines
+  and remote sessions), a message says why and what to try, instead of nothing.
+- Column filter: a long value no longer covers its count, nor widens the window.
+  It is cut, and shown on hover.
+- **Windows installer**: it now has pages, and the last one offers to start
+  forhunt-viewer. Silent installs (`msiexec /i ... /qn`) start nothing.
+- The Start menu shortcut names its icon the way Windows expects.
+- Release pages on GitHub list what changed, from this file.
+
 ## 0.13.1 (2026-12-22)
 
 Fixes from a review of the whole application. Logs and JSON files are read again

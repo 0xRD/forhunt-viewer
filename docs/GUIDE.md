@@ -246,12 +246,18 @@ version.
   > anything they contain.
 
 - **What else happened at that moment?** Right-click a row > *Show events
-  around this time* > *± 1*, *± 5* or *± 30 minutes* (Ctrl+E: ± 5). The time
+  around this time* > *± 1*, *± 5* or *± 30 minutes* (Ctrl+E: ± 5), or
+  *Other duration…* (`90` minutes, `1h30`, `2d`: up to a year). The time
   is the clicked cell's if its column holds times, else the row's main time
   column; the menu names the one used. Your filters, query, sort and grouping
   are set aside, and every event in the window is shown in time order with
   your row selected in the middle. Both ends are included, to 100 ns; the
   search text stays highlighted.
+  - **Only the events that match your filters**: with filters in force, the menu
+    has each width a second time, *my filters kept*. *Keep my filters*, above the
+    grid, switches between those and every event, and names the filters on
+    hover. They follow your tags, and are changed in the previous view, not
+    here. Ctrl+E shows every event; from inside, it keeps the choice made.
   - The marker above the grid changes the width, keeps only the row's
     computer, and goes back to the row when you click its time. It says how
     many rows have no readable time: they cannot be placed in the window.
@@ -363,6 +369,12 @@ version.
   grouped columns. Changes apply at once, to all tabs, and are saved;
   *Reset to default* restores them. A font file that cannot be read is
   refused and the grid keeps its font.
+- **Updates.** Help > *Check for updates…* asks GitHub for the latest release
+  and shows what is new, with a button for its download page and *Copy link*
+  for a machine without Internet access. Nothing is downloaded or installed.
+  *Check for updates at start* (there, and Settings > *Copy, groups, cache*) is
+  off by default; when on, a newer version shows as a button in the menu bar.
+  GitHub sees your IP address and the version you have, nothing else.
 - **Idle means idle**: no repaint without input or running work (0 % CPU),
   10 repaints per second for progress while a job runs (1 per second in the
   background).
@@ -560,9 +572,16 @@ certificate yet):
   right-click > *Open* for this). Alternatively, after checking the SHA-256:
   `xattr -dr com.apple.quarantine /Applications/forhunt-viewer.app`.
   Intel Macs: build from source (below).
-- **Windows.** SmartScreen may warn: *More info > Run anyway*.
+- **Windows.** SmartScreen may warn: *More info > Run anyway*. The last page
+  of the installer offers to start the application. To update, run the new
+  `.msi`: it replaces the installed version. Without any page, from an
+  administrator prompt: `msiexec /i forhunt-viewer-<v>-windows-x86_64.msi /qn`.
 - **Linux.** `chmod +x forhunt-viewer-*.AppImage`. The tarball holds the
   binary, a `.desktop` file and an icon.
+
+The window needs OpenGL 2.0. Where the graphics driver has none (some virtual
+machines and remote sessions), a message says so. The x86_64 version also runs on
+Windows 11 for ARM.
 
 Homebrew (Apple Silicon): `brew install --cask 0xrd/tap/forhunt-viewer`.
 

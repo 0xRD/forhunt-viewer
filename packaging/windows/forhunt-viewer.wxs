@@ -3,7 +3,10 @@
   WiX v5 source of the forhunt-viewer MSI (per-machine).
   Registers forhunt-viewer under "Open with" for .csv / .tsv / .txt / .evtx through
   OpenWithProgids; it never becomes the default handler.
-  Build: wix build -arch x64 -d Version=X.Y.Z -d BinDir=DIR forhunt-viewer.wxs -o out.msi
+  The last page offers to start the application. Silent installs (/qn, /passive)
+  show no page and start nothing.
+  Build: wix extension add WixToolset.UI.wixext/5.0.2
+         wix build -arch x64 -ext WixToolset.UI.wixext -d Version=X.Y.Z -d BinDir=DIR forhunt-viewer.wxs -o out.msi
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="forhunt-viewer"
@@ -13,8 +16,9 @@
            Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of forhunt-viewer is already installed." />
     <MediaTemplate EmbedCab="yes" />
-    <Icon Id="AppIcon" SourceFile="$(var.BinDir)\icon.ico" />
-    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <!-- Windows wants the id to end like the shortcut's target (ICE50). -->
+    <Icon Id="AppIcon.exe" SourceFile="$(var.BinDir)\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.exe" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/0xRD/forhunt-viewer" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -22,7 +26,7 @@
         <Component Id="MainExe" Guid="3B0D8E7A-5C1F-4E29-8A6B-9F2C7D4E1A05">
           <File Id="Exe" Source="$(var.BinDir)\forhunt-viewer.exe" KeyPath="yes">
             <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="forhunt-viewer"
-                      WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" Advertise="yes" />
+                      WorkingDirectory="INSTALLFOLDER" Icon="AppIcon.exe" Advertise="yes" />
           </File>
           <File Id="LicenseMit" Source="$(var.BinDir)\LICENSE-MIT" />
           <File Id="LicenseApache" Source="$(var.BinDir)\LICENSE-APACHE" />
@@ -50,5 +54,45 @@
     <Feature Id="Main">
       <ComponentRef Id="MainExe" />
     </Feature>
+
+    <!-- Runs from the last page, in the user's own process: the application is
+         not started with the installer's administrator rights. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Start forhunt-viewer" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <CustomAction Id="StartApp" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]forhunt-viewer.exe&quot;" Return="asyncNoWait" />
+
+    <!-- Welcome > Install > progress > last page. The stock dialog sets all have
+         a licence to accept; MIT / Apache-2.0 ask for none. -->
+    <UI Id="ViewerUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="1" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed" />
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="StartApp" Order="1"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+    </UI>
+    <UIRef Id="WixUI_Common" />
+    <!-- One feature: nothing to change. -->
+    <Property Id="ARPNOMODIFY" Value="1" />
   </Package>
 </Wix>
